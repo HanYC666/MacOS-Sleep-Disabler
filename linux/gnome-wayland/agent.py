@@ -50,6 +50,10 @@ POWER_REFRESH_TIMEOUT = 6
 ACQUISITION_TIMEOUT = 9
 PUBLIC_MUTATION_TIMEOUT = 20
 MAX_PUBLIC_WAITERS = 64
+# A failsafe episode ends only after the battery recovers this far above the
+# threshold (or AC is confirmed), so reading jitter or a small rise during
+# sleep cannot re-trigger it.
+FAILSAFE_REARM_MARGIN = 5
 STOP_REMOTE_TIMEOUT = 24
 SUSPEND_ATTEMPT_TIMEOUT = 50
 SLEEP_RECONCILE_TIMEOUT = 9
@@ -2856,7 +2860,7 @@ class Agent(dbus.service.Object):
             return True
         if self.battery_percent is None:
             return False
-        return (self.battery_percent > self.threshold or
+        return (self.battery_percent > self.threshold + FAILSAFE_REARM_MARGIN or
                 (self.on_battery is True and
                  self.battery_discharge_state == 'not-discharging'))
 

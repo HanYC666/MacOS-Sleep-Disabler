@@ -35,6 +35,12 @@ Significant changes to Sleep Disabler for macOS and Linux are listed newest firs
 
 - Rebuilt and repackaged separate arm64 and x86_64 macOS ZIPs with the earlier scheduled-sleep warning and battery-failsafe repeat protection included. Both apps use local ad-hoc signing; window and lid hardware behavior still needs attended verification.
 
+## [2026-11-09] - GNOME Wayland failsafe rearm hysteresis
+
+### Fixed
+
+- A battery-failsafe episode now ends only after the battery reads more than 5 points above the threshold (or AC/charging is confirmed). A small rise while asleep or reading jitter no longer rearms the failsafe and re-sleeps shortly after wake. Source-only; not yet deployed to installed copies.
+
 ## [2026-10-24] - macOS battery failsafe repeat protection
 
 ### Fixed

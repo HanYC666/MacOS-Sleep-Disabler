@@ -2367,7 +2367,16 @@ class AgentTests(unittest.TestCase):
             self.agent.check_failsafe()
         self.agent.sleep_now.assert_called_once()
 
-        self.agent.battery_percent = 20.1
+        # A small rise above the threshold (e.g. while asleep) keeps the episode.
+        for percentage in (20.1, 25):
+            self.agent.battery_percent = percentage
+            self.agent.check_failsafe()
+            self.assertTrue(self.agent.failsafe_triggered)
+        self.agent.battery_percent = 20
+        self.agent.check_failsafe()
+        self.assertEqual(self.agent.sleep_now.call_count, 1)
+
+        self.agent.battery_percent = 25.1
         self.agent.check_failsafe()
         self.assertFalse(self.agent.failsafe_triggered)
         self.agent.battery_percent = 20
@@ -2381,7 +2390,8 @@ class AgentTests(unittest.TestCase):
         self.agent.battery_discharge_state = 'discharging'
         for percentage, met, cleared in (
                 (None, False, False), (19.9, True, False),
-                (20, True, False), (20.1, False, True)):
+                (20, True, False), (20.1, False, False), (25, False, False),
+                (25.1, False, True)):
             with self.subTest(percentage=percentage):
                 self.agent.battery_percent = percentage
                 self.assertEqual(self.agent.failsafe_condition_met(), met)
@@ -2389,7 +2399,7 @@ class AgentTests(unittest.TestCase):
 
     def test_positive_recovery_rearms_failsafe_episode(self):
         for on_battery, percentage, discharge in (
-                (False, None, 'unknown'), (True, 21, 'unknown'),
+                (False, None, 'unknown'), (True, 26, 'unknown'),
                 (True, 5, 'not-discharging')):
             self.agent.failsafe = True
             self.agent.failsafe_triggered = True
