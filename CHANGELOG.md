@@ -39,7 +39,7 @@ Significant changes to Sleep Disabler for macOS and Linux are listed newest firs
 
 ### Fixed
 
-- A battery-failsafe episode now ends only after the battery reads more than 5 points above the threshold (or AC/charging is confirmed). A small rise while asleep or reading jitter no longer rearms the failsafe and re-sleeps shortly after wake. Source-only; not yet deployed to installed copies.
+- A battery-failsafe episode now ends only after the battery reads more than 1 point above the threshold (or AC/charging is confirmed). A small rise while asleep or reading jitter no longer rearms the failsafe and re-sleeps shortly after wake. Source-only; not yet deployed to installed copies.
 
 ## [2026-10-24] - macOS battery failsafe repeat protection
 

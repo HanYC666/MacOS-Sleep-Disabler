@@ -53,7 +53,7 @@ MAX_PUBLIC_WAITERS = 64
 # A failsafe episode ends only after the battery recovers this far above the
 # threshold (or AC is confirmed), so reading jitter or a small rise during
 # sleep cannot re-trigger it.
-FAILSAFE_REARM_MARGIN = 5
+FAILSAFE_REARM_MARGIN = 1
 STOP_REMOTE_TIMEOUT = 24
 SUSPEND_ATTEMPT_TIMEOUT = 50
 SLEEP_RECONCILE_TIMEOUT = 9
