@@ -128,6 +128,134 @@ class SystemInstallTests(unittest.TestCase):
             self.install()
         self.assertFalse(self.service.bridge)
 
+    def test_kali_state_hung_old_backend_upgrade_keeps_bridge_and_tolerates_noreply(self):
+        """Hung 0.8.0 backend (active, NoReply), stale stage, state and marker present."""
+        self.install()
+        var = self.root / 'var/lib/sleep-disabler'
+        (var / '.stage.5366Ze7o').mkdir()
+        (var / 'migration.json').write_text(json.dumps(
+            {'owner_uid': self.uid, 'settings': self.settings}))
+        source = self.root / 'next'
+        source.mkdir()
+        for name in ('backend_state.py', 'system_backend.py', 'sleep_guard.py',
+                     'sleep-disabler-system.service'):
+            (source / name).write_bytes((installer.SOURCE / name).read_bytes())
+        (source / 'system_backend.py').write_bytes(
+            (source / 'system_backend.py').read_bytes() + b'\n# 0.8.1\n')
+        calls = []
+        def hung_then_ready(uid, digest, previous):
+            calls.append(1)
+            if len(calls) <= 3:
+                raise type('DBusException', (Exception,), {})('NoReply')
+            return self.ready(uid, digest, previous)
+        transitions = []
+        original = self.service.execute
+        def watch(*args):
+            if args[0] in ('restart', 'stop', 'start'):
+                transitions.append(self.service.bridge)
+            return original(*args)
+        self.service.execute = watch
+        self.install(source, ready=hung_then_ready)
+        self.assertGreater(len(calls), 3)
+        self.assertTrue(transitions and all(transitions))
+        self.assertFalse(self.service.bridge)
+        self.assertTrue(self.service.active)
+
+    def test_hung_backend_never_ready_rolls_back_under_bridge(self):
+        self.install()
+        def hung(*_a):
+            raise type('DBusException', (Exception,), {})('NoReply')
+        with mock.patch.object(installer.time, 'sleep', lambda _s: None), \
+                mock.patch.object(installer.time, 'monotonic', side_effect=iter(
+                    [0, 0, 100, 100, 200, 200, 300, 300, 400, 400, 500, 500])):
+            with self.assertRaises(RuntimeError):
+                self.install(ready=hung)
+        # Neither the new nor the restored backend answers: the bridge must stay held.
+        self.assertTrue(self.service.bridge)
+        receipts = list((self.root / 'var/lib/sleep-disabler/install-history').glob(
+            '*/transaction.json'))
+        self.assertIn('recovery-required',
+                      [json.loads(r.read_text())['status'] for r in receipts])
+
+    def test_service_snapshot_requests_nrestarts(self):
+        out = types.SimpleNamespace(stdout='ActiveState=active\nMainPID=7\nNRestarts=179\n')
+        with mock.patch.object(installer.subprocess, 'run', return_value=out) as run:
+            snap = installer.service_snapshot()
+        self.assertIn('--property=NRestarts', run.call_args[0][0])
+        self.assertEqual(snap['restarts'], 179)
+
+    def test_backend_version_bumped_and_new_code_must_report_it(self):
+        import re
+        text = (installer.SOURCE / 'system_backend.py').read_text()
+        self.assertEqual(int(re.search(r'^VERSION = (\d+)$', text, re.M).group(1)),
+                         installer.BACKEND_VERSION)
+        self.assertGreater(installer.BACKEND_VERSION, 1)
+
+    def test_systemctl_transitions_allow_slow_stop_of_hung_backend(self):
+        with mock.patch.object(installer, 'run') as run:
+            installer.systemctl('restart', installer.UNIT)
+        self.assertGreaterEqual(run.call_args.kwargs['timeout'], 60)
+
+    def test_proven_prior_bridge_is_adopted_not_refused(self):
+        calls = []
+        def fake_run(args, **_kw):
+            calls.append(args)
+            return types.SimpleNamespace(returncode=0)
+        with mock.patch.object(installer.subprocess, 'run', fake_run), \
+                mock.patch.object(installer, 'bridge_ready', return_value=True):
+            installer.Bridge().__enter__()
+        self.assertFalse(any('systemd-run' in str(c) for c in calls))
+        with mock.patch.object(installer.subprocess, 'run', fake_run), \
+                mock.patch.object(installer, 'bridge_ready', return_value=False):
+            with self.assertRaisesRegex(RuntimeError, 'prior installer bridge'):
+                installer.Bridge().__enter__()
+
+    def test_stability_window_reports_progress(self):
+        messages = []
+        installer.install(self.uid, self.settings, root=self.root,
+            execute=self.service.execute, bus_reload=lambda: None, ready=self.ready,
+            snapshot=self.service.snapshot, bridge_factory=self.service.bridge_factory,
+            stable_seconds=30, stable_interval=2, sleeper=self.sleeper,
+            clock=lambda: self.now, progress=messages.append)
+        text = '\n'.join(messages)
+        self.assertIn('Verifying backend stability (0s/30s)', text)
+        self.assertIn('(30s/30s)', text)
+
+    def test_interrupt_during_window_is_deferred_not_rolled_back(self):
+        import os
+        import signal
+        sent = []
+        def interrupt(n):
+            if n == 3:
+                sent.append(1)
+                os.kill(os.getpid(), signal.SIGINT)
+        self.during_window = interrupt
+        before = signal.getsignal(signal.SIGINT)
+        self.install()
+        self.assertTrue(sent)
+        self.assertEqual(signal.getsignal(signal.SIGINT), before)
+        self.assertTrue(self.service.active)
+        self.assertNotIn(('stop', installer.UNIT), self.service.calls)
+        self.assertFalse(self.service.bridge)
+
+    def test_old_backend_that_cannot_restart_keeps_bridge_after_rollback_failure(self):
+        self.install()
+        gate = {'fail': False}
+        def ready(uid, digest, previous):
+            if gate['fail']:
+                raise type('DBusException', (Exception,), {})('NameHasNoOwner')
+            return self.ready(uid, digest, previous)
+        def stable_fail(n):
+            gate['fail'] = True
+            self.service.active = False
+        self.during_window = stable_fail
+        with mock.patch.object(installer.time, 'sleep', lambda _s: None), \
+                mock.patch.object(installer.time, 'monotonic', side_effect=iter(
+                    [0, 0, 100, 100, 200, 200, 300, 300])):
+            with self.assertRaises(RuntimeError):
+                self.install(ready=ready)
+        self.assertTrue(self.service.bridge)
+
     def test_ready_error_during_window_is_rolled_back(self):
         count = []
         def flaky(uid, digest, previous):

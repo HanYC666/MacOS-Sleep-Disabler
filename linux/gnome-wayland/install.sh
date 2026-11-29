@@ -136,11 +136,21 @@ cleanup_root_stage() {
         return 0
     else
         bridge_status=$?
-        if [ "$bridge_status" -ne 3 ]; then
+        # 3 = inactive, 4 = unit not loaded (a collected transient unit); both mean no bridge.
+        if [ "$bridge_status" -ne 3 ] && [ "$bridge_status" -ne 4 ]; then
             printf '%s\n' "Installer bridge state could not be verified; staged code retained at $root_stage" >&2
             return 1
         fi
     fi
+    # Stages left by interrupted earlier runs: only known payload files, then rmdir.
+    for old_stage in /var/lib/sleep-disabler/.stage.????????; do
+        [ "$old_stage" = "$root_stage" ] && continue
+        [ -d "$old_stage" ] || continue
+        for payload_name in system_install.py backend_state.py system_backend.py sleep_guard.py sleep-disabler-system.service; do
+            sudo /usr/bin/find "$old_stage" -maxdepth 1 -type f -name "$payload_name" -delete 2>/dev/null || true
+        done
+        sudo /usr/bin/rmdir "$old_stage" 2>/dev/null || true
+    done
     for payload_name in system_install.py backend_state.py system_backend.py sleep_guard.py sleep-disabler-system.service; do
         sudo /usr/bin/find "$root_stage" -maxdepth 1 -type f -name "$payload_name" -delete || return 1
     done
