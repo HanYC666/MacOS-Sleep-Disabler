@@ -31,7 +31,7 @@ Architecture decision: use a root-owned system-bus backend with installer-record
   - [x] T110.2: system_install.py keeps the bridge and old agent until the new backend is stable for >=30 s with inhibitors verified, and rolls back to the old agent if it is not. Accept: isolated regressions for crash-after-READY, crash-loop and success paths.
   - [~] T110.3: Status: ExecStopPost gap holder fake-tested; needs attended kill -9 check with systemd-inhibit --list. Prevent inhibitor gaps across backend restarts (e.g. bridge/hold until restart proven, Restart policy). Accept: documented design plus regression.
   - [x] T110.4: Regression running the backend poll loop under a real private dbus-daemon for >3 cycles. Accept: test fails on pre-fix code, passes after.
-  - [~] T110.5: Status: attributed to the thread/private-bus defect; unverified on deployment. Explain why sleep-disablerctl reports systemBackendState unavailable (NoReply) while backend inhibitors are held; fix if a code defect. Accept: cause recorded in evidence, regression if fixed.
+  - [x] T110.5: Kali runs fixed backend stably (NRestarts=0, blocks held, no suspends). Evidence: evidence/T110/2026-11-29-kali-deploy.md
 
 - [~] T111: Upgrade audit merged: hung/crash-looping old backend tolerated, stale bridge adopted, interrupts deferred, stability progress shown, stale stages pruned, backend v2/agent 0.8.1; Kali rerun pending. Evidence: evidence/T111/
 
