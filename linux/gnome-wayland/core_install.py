@@ -18,6 +18,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import re
+import stat
+from urllib.parse import quote
 
 
 SERVICE = 'sleep-disabler-gnome.service'
@@ -177,6 +180,14 @@ def unit_escape(path):
     if not text.isprintable():
         raise ValueError('unit executable path contains a control character')
     return '"' + text.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').replace('$', '$$') + '"'
+
+
+def desktop_exec_quote(path):
+    text = str(path)
+    if not text.isprintable():
+        raise ValueError('autostart path contains a control character')
+    return '"' + text.replace('\\', '\\\\').replace('"', '\\"').replace('$', '\\$') \
+        .replace('`', '\\`').replace('%', '%%') + '"'
 
 
 def environment_assignment(name, value):
@@ -502,10 +513,99 @@ def installation_lock(path):
         yield lock.fileno()
 
 
-def run_installer(source, python, descriptor):
+def offline_session_preflight():
+    """Allow an idle SSH bus while refusing a live Shell or agent."""
+    uid = os.getuid()
+    runtime = Path('/run/user') / str(uid)
+    selected_runtime = os.environ.get('XDG_RUNTIME_DIR')
+    paths = {runtime / 'bus'}
+    if selected_runtime:
+        paths.add(Path(selected_runtime) / 'bus')
+    addresses = []
+    for path in paths:
+        if path.exists() or path.is_symlink():
+            info = path.lstat()
+            if not stat.S_ISSOCK(info.st_mode) or info.st_uid != uid:
+                raise ValueError('user bus path is not a same-user socket: ' + str(path))
+            addresses.append('unix:path=' + quote(str(path), safe='/'))
+    if os.environ.get('DBUS_SESSION_BUS_ADDRESS'):
+        addresses.append(os.environ['DBUS_SESSION_BUS_ADDRESS'])
+    if addresses:
+        try:
+            import dbus
+            for address in addresses:
+                bus = dbus.bus.BusConnection(address)
+                try:
+                    names = dbus.Interface(bus.get_object('org.freedesktop.DBus',
+                        '/org/freedesktop/DBus', introspect=False), 'org.freedesktop.DBus')
+                    for name in ('org.gnome.Shell', 'org.sleepdisabler.App'):
+                        if names.NameHasOwner(name, timeout=3):
+                            raise ValueError(name + ' is active on the user bus; run install.sh '
+                                             'from that GNOME Wayland session with matching XDG paths, '
+                                             'or log out before --headless')
+                finally:
+                    bus.close()
+        except ValueError:
+            raise
+        except Exception as error:
+            raise ValueError('cannot inspect user bus ownership safely: ' + str(error)) from error
+    proc = Path('/proc')
+    if proc.is_dir():
+        try:
+            for entry in proc.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    if entry.stat().st_uid == uid:
+                        if (entry / 'comm').read_text().strip() == 'gnome-shell':
+                            raise ValueError('GNOME Shell is running for this user; run install.sh in that '
+                                             'session with matching XDG paths, or log out before --headless')
+                        command = (entry / 'cmdline').read_bytes().split(b'\0')
+                        if any(arg.endswith(b'/sleep-disabler-gnome/agent.py') for arg in command):
+                            raise ValueError('Sleep Disabler agent is running for this user; run install.sh '
+                                             'from its GNOME Wayland session or stop it before --headless')
+                except PermissionError as error:
+                    raise ValueError('cannot inspect same-user session process: ' + str(error)) from error
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+        except OSError as error:
+            raise ValueError('cannot establish whether GNOME Shell is running: ' + str(error)) from error
+
+
+def offline_paths_preflight(transaction):
+    home = installation_home()
+    if home.stat().st_uid != os.getuid():
+        raise ValueError('HOME is not owned by the installing user: ' + str(home))
+    for name, default in (('XDG_CONFIG_HOME', '.config'), ('XDG_DATA_HOME', '.local/share'),
+                          ('XDG_STATE_HOME', '.local/state')):
+        effective_xdg(name, default)
+    transaction.validate_destinations()
+    panel = effective_xdg('XDG_DATA_HOME', '.local/share') / \
+        'gnome-shell/extensions/sleep-disabler@local'
+    wants = transaction.unit.parent / 'graphical-session.target.wants'
+    link = wants / SERVICE
+    autostart = config_home() / 'autostart/sleep-disabler-enable.desktop'
+    for parent in (panel.parent, wants, autostart.parent):
+        if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+            raise ValueError('unsupported offline installation parent: ' + str(parent))
+    if panel.is_symlink() or (panel.exists() and not panel.is_dir()):
+        raise ValueError('unsupported managed extension destination: ' + str(panel))
+    if link.exists() or link.is_symlink():
+        if not link.is_symlink() or os.readlink(link) != str(transaction.unit):
+            raise ValueError('user service enablement is unmanaged or shadowed: ' + str(link))
+    if autostart.is_symlink() or (autostart.exists() and not autostart.is_file()):
+        raise ValueError('unsupported panel autostart destination: ' + str(autostart))
+    if autostart.exists() and not autostart.read_bytes().startswith(b'# Managed by Sleep Disabler\n'):
+        raise ValueError('unmanaged panel autostart destination: ' + str(autostart))
+    return panel, wants, link, autostart
+
+
+def run_installer(source, python, descriptor, headless=False):
     environment = os.environ.copy()
     environment['SLEEP_DISABLER_INSTALL_LOCK_FD'] = str(descriptor)
     environment['PYTHON'] = python
+    if headless:
+        environment['SLEEP_DISABLER_HEADLESS'] = '1'
     process = subprocess.Popen(['sh', str(source / 'install.sh'), '--under-install-lock'],
                                env=environment, pass_fds=(descriptor,), start_new_session=True)
     previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
@@ -593,13 +693,14 @@ class CoreTransaction:
         if self.record.exists():
             self.record.rename(self.record.with_name(self.record.name + '.' + outcome + '.' + self.tag))
 
-    def stage(self):
+    def stage(self, *, offline=False):
         version, api = source_versions(self.source / 'agent.py')
         for target in (self.program, self.cli, self.unit):
             target.parent.mkdir(parents=True, exist_ok=True)
         stage = Path(tempfile.mkdtemp(prefix='.sleep-disabler-core-stage.', dir=self.program.parent))
-        for name in ('agent.py', 'ctl.py', 'key_guard.py', 'guard_status.py',
-                     'sleep_guard.py', 'system_guard_install.py'):
+        names = ('agent.py', 'ctl.py', 'key_guard.py', 'guard_status.py',
+                 'sleep_guard.py', 'system_guard_install.py')
+        for name in names + (('panel_autostart.py',) if offline else ()):
             shutil.copyfile(self.source / name, stage / name)
             (stage / name).chmod(0o644)
         (stage / 'agent-launcher').write_text(launcher(self.python, self.program / 'agent.py'))
@@ -620,10 +721,8 @@ class CoreTransaction:
         # Compile staging sources without importing/starting the agent.
         compile_script = 'import pathlib,sys; [compile(pathlib.Path(p).read_text(),p,"exec") for p in sys.argv[1:]]'
         for command in ([self.python, '-c', 'import dbus, gi'],
-                        [self.python, '-c', compile_script, str(stage / 'agent.py'),
-                         str(stage / 'ctl.py'), str(stage / 'key_guard.py'),
-                         str(stage / 'guard_status.py'), str(stage / 'sleep_guard.py'),
-                         str(stage / 'system_guard_install.py')],
+                        [self.python, '-c', compile_script, *(str(stage / name) for name in names),
+                         *((str(stage / 'panel_autostart.py'),) if offline else ())],
                         ['sh', '-n', str(stage / 'agent-launcher')], ['sh', '-n', str(cli_stage)]):
             result = run(command)
             if result.returncode:
@@ -864,6 +963,104 @@ class CoreTransaction:
         print('CLI: ' + str(self.cli) + ' status')
         return 0
 
+    def install_offline(self):
+        """Stage user artifacts and offline enablement without touching a live manager."""
+        offline_session_preflight()
+        panel, wants, link, autostart = offline_paths_preflight(self)
+        prior_panel = panel.stat() if panel.exists() else None
+        prior_link = link.lstat() if link.is_symlink() else None
+        prior_unit = self.unit.read_bytes() if self.unit.exists() else None
+        prior_autostart = autostart.read_bytes() if autostart.exists() else None
+        old_state_home = None
+        if self.unit.exists():
+            old_state_home = previous_state_home(self.unit, None, False)
+            previous_python = prior_interpreter(self.program, self.unit)
+            previous_launcher = self.program / 'agent-launcher'
+            starts = [line.strip() for line in self.unit.read_text().splitlines()
+                      if line.lstrip().startswith('ExecStart=')]
+            dropins = self.unit.with_name(self.unit.name + '.d')
+            if (old_state_home is None or previous_python is None or
+                    starts != ['ExecStart=' + unit_escape(previous_launcher)] or
+                    not previous_launcher.is_file() or
+                    previous_launcher.read_text() != launcher(previous_python, self.program / 'agent.py') or
+                    dropins.exists() or dropins.is_symlink()):
+                raise ValueError('previous offline unit state home or launcher is unproven; '
+                                 'reinstall from its GNOME session')
+            verify_state_home_transition(old_state_home, self.state_home.resolve(), False)
+        if self.record.exists() or self.record.is_symlink():
+            raise ValueError('unfinished core transaction retained at ' + str(self.record))
+        version, api = self.stage(offline=True)
+        panel.parent.mkdir(parents=True, exist_ok=True)
+        wants.mkdir(parents=True, exist_ok=True)
+        autostart.parent.mkdir(parents=True, exist_ok=True)
+        staged_panel = Path(tempfile.mkdtemp(prefix='.sleep-disabler-panel-stage.', dir=panel.parent))
+        shutil.copyfile(self.source / 'extension/sleep-disabler@local/metadata.json', staged_panel / 'metadata.json')
+        shutil.copyfile(self.source / 'extension/sleep-disabler@local/extension.js', staged_panel / 'extension.js')
+        metadata = json.loads((staged_panel / 'metadata.json').read_text())
+        source = (staged_panel / 'extension.js').read_text()
+        runtime = re.search(r"^const PANEL_RUNTIME_VERSION = '([1-9][0-9]*)';$", source, re.M)
+        if (metadata.get('uuid') != 'sleep-disabler@local' or
+                type(metadata.get('version')) is not int or not runtime or
+                metadata['version'] != int(runtime.group(1)) or
+                not isinstance(metadata.get('shell-version'), list) or not metadata['shell-version']):
+            raise ValueError('staged panel metadata/runtime mismatch')
+        staged_link = None
+        if not link.is_symlink():
+            staged_link = wants / ('.sleep-disabler-enable-stage.' + self.tag)
+            staged_link.symlink_to(self.unit)
+        staged_autostart = autostart.with_name('.sleep-disabler-autostart-stage.' + self.tag + '.desktop')
+        staged_autostart.write_text('# Managed by Sleep Disabler\n[Desktop Entry]\nType=Application\n'
+                                    'Name=Sleep Disabler panel activation\nOnlyShowIn=GNOME;\n'
+                                    'Exec=' + ' '.join(desktop_exec_quote(item) for item in
+                                    (self.python, self.program / 'panel_autostart.py', panel)) + '\n')
+        staged_autostart.chmod(0o644)
+        self.staged[panel] = staged_panel
+        self.staged[autostart] = staged_autostart
+        if staged_link:
+            self.staged[link] = staged_link
+        offline_session_preflight()
+        offline_paths_preflight(self)
+        current_panel = panel.stat() if panel.exists() else None
+        current_link = link.lstat() if link.is_symlink() else None
+        if ((prior_panel is None) != (current_panel is None) or
+                (prior_panel and (prior_panel.st_dev, prior_panel.st_ino) !=
+                 (current_panel.st_dev, current_panel.st_ino)) or
+                (prior_link is None) != (current_link is None) or
+                (prior_link and (prior_link.st_dev, prior_link.st_ino) !=
+                 (current_link.st_dev, current_link.st_ino)) or
+                (autostart.read_bytes() if autostart.exists() else None) != prior_autostart or
+                (self.unit.read_bytes() if self.unit.exists() else None) != prior_unit):
+            raise ValueError('offline installation targets changed during staging')
+        if self.unit.exists() and previous_state_home(self.unit, None, False) != old_state_home:
+            raise ValueError('previous state home changed during offline staging')
+        self.record_intent(False, False, None, None)
+        try:
+            for target, staged in self.staged.items():
+                if target.exists() or target.is_symlink():
+                    backup = target.with_name(target.name + '.previous.' + self.tag)
+                    self.backups[target] = backup
+                    target.rename(backup)
+                self.switched.add(target)
+                staged.rename(target)
+            self.acknowledge_commit(version, api)
+        except BaseException as error:
+            for target in reversed(tuple(self.staged)):
+                if target not in self.switched and target not in self.backups:
+                    continue
+                try:
+                    if target.exists() or target.is_symlink():
+                        target.rename(target.with_name(target.name + '.failed.' + self.tag))
+                    backup = self.backups.get(target)
+                    if backup and backup.exists():
+                        backup.rename(target)
+                except OSError:
+                    print('Offline rollback could not restore ' + str(target), file=sys.stderr)
+            print('Offline core installation failed: ' + str(error), file=sys.stderr)
+            return 1
+        self.archive_record('committed')
+        print('User service enabled offline; panel activation is queued for the next GNOME Wayland login.')
+        return 0
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -872,10 +1069,21 @@ def main():
     parser.add_argument('--state-json', action='store_true')
     parser.add_argument('--panel-runtime')
     parser.add_argument('--run-installer', action='store_true')
+    parser.add_argument('--headless', action='store_true')
+    parser.add_argument('--offline-preflight', action='store_true')
+    parser.add_argument('--offline-install')
     parser.add_argument('--preflight-discovery', action='store_true')
     parser.add_argument('--commit-receipt')
     parser.add_argument('--gnome', nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.offline_preflight:
+        try:
+            offline_session_preflight()
+            offline_paths_preflight(CoreTransaction(Path(__file__).resolve().parent, args.python))
+            return 0
+        except (OSError, ValueError) as error:
+            print('Offline preflight failed: ' + str(error), file=sys.stderr)
+            return 1
     if args.preflight_discovery:
         try:
             preflight_discovery()
@@ -913,7 +1121,10 @@ def main():
         transaction.program.parent.mkdir(parents=True, exist_ok=True)
         with installation_lock(transaction.program.parent / '.sleep-disabler-install.lock') as descriptor:
             if args.run_installer:
-                return run_installer(transaction.source, args.python, descriptor)
+                return run_installer(transaction.source, args.python, descriptor, args.headless)
+            if args.offline_install:
+                transaction.commit_receipt = Path(args.offline_install)
+                return transaction.install_offline()
             return transaction.install()
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         print('Core staging failed before switch: ' + str(error), file=sys.stderr)

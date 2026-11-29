@@ -25,12 +25,18 @@ case "${XDG_STATE_HOME:-$HOME/.local/state}" in
     *) printf '%s\n' 'XDG_STATE_HOME must be an absolute path.' >&2; exit 1 ;;
 esac
 
-case ":${XDG_CURRENT_DESKTOP:-}:" in
-    *GNOME*|*gnome*) ;;
-    *) printf '%s\n' 'Run this installer from a GNOME desktop session.' >&2; exit 1 ;;
+headless=false
+case "${1:-}" in
+    --headless) headless=true ;;
+    --under-install-lock) [ "${SLEEP_DISABLER_HEADLESS:-0}" = 1 ] && headless=true ;;
+    '') case ":${XDG_CURRENT_DESKTOP:-}:" in
+        *GNOME*|*gnome*) ;;
+        *) headless=true ;;
+        esac ;;
+    *) printf '%s\n' 'Usage: sh install.sh [--headless]' >&2; exit 1 ;;
 esac
-if [ "${XDG_SESSION_TYPE:-}" != wayland ]; then
-    printf '%s\n' 'Run this installer from your GNOME Wayland desktop session.' >&2
+if [ "$headless" = false ] && [ "${XDG_SESSION_TYPE:-}" != wayland ]; then
+    printf '%s\n' 'Run this installer from your GNOME Wayland desktop session, or use --headless without an active GNOME Shell or agent.' >&2
     exit 1
 fi
 if ! "$python_bin" -c 'import dbus, gi' >/dev/null 2>&1; then
@@ -46,13 +52,18 @@ case "$python_bin" in
     *) python_bin="$PWD/$python_bin" ;;
 esac
 if [ "${1:-}" != '--under-install-lock' ]; then
+    if [ "$headless" = true ]; then
+        exec "$python_bin" "$base_dir/core_install.py" --python "$python_bin" --run-installer --headless
+    fi
     exec "$python_bin" "$base_dir/core_install.py" --python "$python_bin" --run-installer
 fi
 if [ -z "${SLEEP_DISABLER_INSTALL_LOCK_FD:-}" ]; then
     printf '%s\n' 'Installer lock descriptor is missing.' >&2
     exit 1
 fi
-if ! "$python_bin" "$base_dir/core_install.py" --python "$python_bin" --preflight-discovery; then
+if [ "$headless" = true ]; then
+    if ! "$python_bin" "$base_dir/core_install.py" --python "$python_bin" --offline-preflight; then exit 1; fi
+elif ! "$python_bin" "$base_dir/core_install.py" --python "$python_bin" --preflight-discovery; then
     exit 1
 fi
 settings_snapshot() {
@@ -90,6 +101,10 @@ if ! sudo -v; then
     printf '%s\n' 'Administrator authentication failed; no installation started.' >&2
     exit 1
 fi
+if [ "$headless" = true ] && ! "$python_bin" "$base_dir/core_install.py" --python "$python_bin" --offline-preflight; then
+    printf '%s\n' 'Session or installation paths changed during authentication; backend deployment did not start.' >&2
+    exit 1
+fi
 if ! sudo /usr/bin/install -d -m 0700 /var/lib/sleep-disabler; then
     exit 1
 fi
@@ -109,6 +124,10 @@ for payload_name in system_install.py backend_state.py system_backend.py sleep_g
         exit 1
     fi
 done
+if [ "$headless" = true ] && ! "$python_bin" "$base_dir/core_install.py" --python "$python_bin" --offline-preflight; then
+    printf '%s\n' 'Session or installation paths changed before backend deployment; staged root files will be cleaned.' >&2
+    exit 1
+fi
 if ! settings_snapshot | sudo /usr/bin/python3 -I "$root_stage/system_install.py" prepare; then
     printf '%s\n' 'System backend preparation failed; the session core was not switched.' >&2
     exit 1
@@ -143,8 +162,14 @@ if [ -e "$panel_record" ] || [ -L "$panel_record" ]; then
     printf '%s\n' "Unfinished panel transaction retained at $panel_record; inspect its paths before retrying. No core or panel files were switched." >&2
     exit 1
 fi
-previous_panel_runtime=$("$python_bin" "$base_dir/core_install.py" --python "$python_bin" --state-field panelRuntimeVersion 2>/dev/null) || previous_panel_runtime=''
-if ! "$python_bin" "$base_dir/core_install.py" --python "$python_bin" --commit-receipt "$core_commit_receipt"; then
+if [ "$headless" = true ]; then
+    previous_panel_runtime=''
+    core_mode=--offline-install
+else
+    previous_panel_runtime=$("$python_bin" "$base_dir/core_install.py" --python "$python_bin" --state-field panelRuntimeVersion 2>/dev/null) || previous_panel_runtime=''
+    core_mode=--commit-receipt
+fi
+if ! "$python_bin" "$base_dir/core_install.py" --python "$python_bin" "$core_mode" "$core_commit_receipt"; then
     if [ -f "$core_commit_receipt" ]; then
         printf '%s\n' 'Core commit proven, but installer completion was interrupted; the core and CLI remain usable.' >&2
         exit 2
@@ -155,6 +180,10 @@ core_committed=true
 if ! settings_snapshot | sudo /usr/bin/python3 -I "$root_stage/system_install.py" finalize; then
     printf '%s\n' 'System backend migration remains in safe prevention mode; inspect its root-owned migration record.' >&2
     exit 2
+fi
+if [ "$headless" = true ]; then
+    printf '%s\n' 'Backend installed; user service and panel staged for the next GNOME login. Live panel/runtime status is unverified.'
+    exit 0
 fi
 extension_parent=$(dirname -- "$extension_target")
 if ! install -d "$extension_parent"; then

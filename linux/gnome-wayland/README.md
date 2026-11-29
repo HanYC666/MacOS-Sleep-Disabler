@@ -13,6 +13,16 @@ sudo apt install python3-dbus python3-gi
 sh ./install.sh
 ```
 
+For an SSH install with no logged-in user session, run as the intended desktop user (not through `sudo sh`):
+
+```sh
+sh ./install.sh --headless
+```
+
+When GNOME desktop variables are absent, `sh ./install.sh` selects the same headless path. The installer asks for sudo only for the root-owned backend. An idle user bus from an SSH login is allowed: read-only bus name checks ensure neither GNOME Shell nor the Sleep Disabler agent owns the session, and the installer does not start the user manager or session service. If either is active, the installer stops before sudo and directs you to perform the upgrade in that GNOME Wayland session with its actual XDG paths, or log out first. Headless mode installs and verifies the early backend, stages the user service and panel, enables the service through `graphical-session.target.wants`, and installs a GNOME-only autostart entry that enables the extension when Shell discovers its exact staged path. The helper retries for a bounded period and checks GNOME's active extension list plus panel runtime registration when D-Bus is available. If activation remains pending, log in to GNOME Wayland, run `gnome-extensions enable sleep-disabler@local`, and inspect `sleep-disablerctl status`. The headless success message proves only staged files and offline enablement; the active Shell/runtime and physical sleep behavior are not verified by the SSH installer.
+
+Custom `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, and `XDG_STATE_HOME` must be absolute and must also be used by the subsequent GNOME session. The autostart entry is placed under the selected config home and refuses a different data home at login. Offline installation rejects existing unmanaged enablement or autostart paths and any previous unit whose state home or launcher cannot be proven. A backend upgrade retains its canonical root settings; a pending first-install migration uses its root-owned recorded desired state only while the canonical state still equals the provisional protected state, so stale user preferences cannot overwrite a later backend change.
+
 If the top-bar icon does not appear immediately, log out and back in, then run:
 
 ```sh
@@ -39,7 +49,7 @@ A verified core commits before panel deployment. Extension metadata, UUID, requi
 
 One inherited file lock serializes the entire core-plus-panel installation. Catchable interruption during switching uses rollback; interruption after core commit retains the working core and follows panel recovery. Before switching, both phases persist their artifact/backup paths in transaction records. SIGKILL or power loss cannot run rollback: a later installer detects an unfinished record and stops before overwriting evidence. The diagnostic names the record to inspect; it may represent partial rollback or a completed deployment whose record could not be archived. Completed records are retained with outcome suffixes. Core records are under `~/.local/lib`, and panel records are beside the UUID directory. Several separate renames are not a crash-atomic deployment. Supplied XDG paths must be absolute. A failed optional backup-archive move prints the retained path while preserving proven deployment success.
 
-Exit `0` means exact agent/API and panel runtime proof succeeded; a visual panel check is still required. Exit `2` means the service and CLI are usable while the panel is pending or its upgrade failed. Exit `1` means core validation/deployment failed. `~/.local/bin/sleep-disablerctl` remains available after a panel-only failure. Installation restarts the agent and restores the saved prevention switch when it was on; inhibitor ownership is reacquired asynchronously after startup checks.
+For a desktop install, exit `0` means exact agent/API and panel runtime proof succeeded; a visual panel check is still required. For a headless install, exit `0` means the backend was verified and user files, offline service enablement, and next-login panel activation were staged; it does not prove a running session. Exit `2` means the service and CLI are usable while the panel is pending or its upgrade failed. Exit `1` means core validation/deployment failed. `~/.local/bin/sleep-disablerctl` remains available after a panel-only failure. Desktop installation restarts the agent and restores the saved prevention switch when it was on; inhibitor ownership is reacquired asynchronously after startup checks.
 
 ### Inspect retained installation evidence
 
