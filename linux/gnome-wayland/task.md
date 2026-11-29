@@ -33,7 +33,7 @@ Architecture decision: use a root-owned system-bus backend with installer-record
   - [x] T110.4: Regression running the backend poll loop under a real private dbus-daemon for >3 cycles. Accept: test fails on pre-fix code, passes after.
   - [~] T110.5: Status: attributed to the thread/private-bus defect; unverified on deployment. Explain why sleep-disablerctl reports systemBackendState unavailable (NoReply) while backend inhibitors are held; fix if a code defect. Accept: cause recorded in evidence, regression if fixed.
 
-- [ ] T111: Upgrade-path audit: from the current kali state, `git pull` then `./install.sh --headless` must succeed first time and keep sleep and lid blocks held throughout. Accept: regressions for the exact kali state (hung 0.8.0 backend answering NoReply while holding inhibitors, retained /var/lib/sleep-disabler/.stage.*, prevention desired, lid closed, panel inactive, unverifiable bridge state); runtime version bumped so readiness proves new code; evidence lists each installer step and what holds inhibitors during it. Depends: T110. Evidence: evidence/T111/
+- [~] T111: Upgrade audit merged: hung/crash-looping old backend tolerated, stale bridge adopted, interrupts deferred, stability progress shown, stale stages pruned, backend v2/agent 0.8.1; Kali rerun pending. Evidence: evidence/T111/
 
 ## Configurable lock behavior (2026-10-24)
 
