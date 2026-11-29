@@ -8,8 +8,8 @@ Work directly in the main checkout; never create a worktree or second checkout. 
 
 - [x] T101: Installed T100 on Kali with matching hashes, preserved preferences and top switch, and verified agent inhibitors after bridge removal; panel runtime awaits a later Shell reload. Depends: T100. Evidence: evidence/T101/
 
-- [x] T102: Design early system prevention backend and GNOME session split with sudo installer; accept reviewed boot ordering, trusted state/control boundary, failsafe ownership and upgrade plan. Depends: T100. Evidence: evidence/T102/
-- [~] T103: Implement and locally verify T102 architecture and sudo installer without deployment; accept isolated backend, authorization, boot/reconnect, settings/failsafe, installer rollback tests and updated docs. Depends: T102. Evidence: evidence/T103/
+- [x] T102: Design early system prevention backend and GNOME session split with sudo installer; accept reviewed boot ordering, trusted state/control boundary, failsafe ownership and upgrade plan. Depends: T100. Evidence: evidence/T103/2026-11-29-local-verification.md
+- [x] T103: Implement and locally verify T102 architecture and sudo installer without deployment; accept isolated backend, authorization, boot/reconnect, settings/failsafe, installer rollback tests and updated docs. Depends: T102. Evidence: evidence/T103/
 
 Architecture decision: use a root-owned system-bus backend with installer-recorded UID authorization on every mutating call and root-owned canonical scalar settings; own sleep/lid, failsafe and timer centrally while session agent retains GNOME features. Start after dbus/logind and before display-manager with readiness only after saved prevention inhibitors are acquired; UPower is optional/retried. Backend must retain inhibitors during session disconnect and provide coordinated intentional-suspend release and trusted guard authorization. Installer prompts via sudo, migrates validated settings without executing user code as root, and rolls back failures; no new dependencies unless necessary. Preserve UI functionality and inspect the existing guard contract before changing it.
 
