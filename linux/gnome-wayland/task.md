@@ -13,6 +13,8 @@ Work directly in the main checkout; never create a worktree or second checkout. 
 
 Architecture decision: use a root-owned system-bus backend with installer-recorded UID authorization on every mutating call and root-owned canonical scalar settings; own sleep/lid, failsafe and timer centrally while session agent retains GNOME features. Start after dbus/logind and before display-manager with readiness only after saved prevention inhibitors are acquired; UPower is optional/retried. Backend must retain inhibitors during session disconnect and provide coordinated intentional-suspend release and trusted guard authorization. Installer prompts via sudo, migrates validated settings without executing user code as root, and rolls back failures; no new dependencies unless necessary. Preserve UI functionality and inspect the existing guard contract before changing it.
 
+- [~] T105: Support SSH/headless installation with no logged-in GNOME session; accept sudo installation of early backend, deferred session/panel setup at next login, safe active-session upgrade and isolated regression coverage without real sudo. Depends: T103. Evidence: evidence/T105/
+
 ## Configurable lock behavior (2026-10-24)
 
 Pre-push verification: 398 isolated Python tests completed successfully (one existing systemd-verifier sandbox skip), including 225 agent, 85 core installer, 44 user installer, and 17 shortcut-guard tests. The GJS panel callback/lifecycle/error and suspend-hook harnesses passed with fake UI/bus objects. No host sleep operation was issued. Node is unavailable here, so the separate Node harness was not rerun; GJS exercised the extension callbacks. These results do not replace live Shell or hardware checks.
