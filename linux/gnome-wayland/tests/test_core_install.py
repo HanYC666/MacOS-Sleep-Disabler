@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,98 @@ spec.loader.exec_module(core)
 
 
 class CoreTests(unittest.TestCase):
+    @contextmanager
+    def headless_shell_fixture(self, *, count=1, shell_type='wayland', owner_pid=321,
+                               data_home=None):
+        runtime = self.root / 'runtime'
+        runtime.mkdir(exist_ok=True)
+        bus_path = runtime / 'bus'
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(str(bus_path))
+        shells = []
+        for pid in range(321, 321 + count):
+            shell = self.root / str(pid)
+            shell.mkdir(exist_ok=True)
+            (shell / 'comm').write_text('gnome-shell\n')
+            values = {'HOME': str(self.home), 'XDG_SESSION_TYPE': shell_type,
+                      'XDG_CURRENT_DESKTOP': 'GNOME', 'XDG_RUNTIME_DIR': str(runtime),
+                      'XDG_CONFIG_HOME': str(self.root / 'session-config'),
+                      'XDG_DATA_HOME': str(data_home or self.root / 'session-data'),
+                      'XDG_STATE_HOME': str(self.root / 'session-state')}
+            (shell / 'environ').write_bytes(b'\0'.join(
+                (name + '=' + value).encode() for name, value in values.items()) + b'\0')
+            shells.append(shell)
+        original_is_dir = Path.is_dir
+        original_iterdir = Path.iterdir
+        def is_dir(path):
+            return True if path == Path('/proc') else original_is_dir(path)
+        def iterdir(path):
+            return iter(shells) if path == Path('/proc') else original_iterdir(path)
+        names = types.SimpleNamespace(GetNameOwner=lambda *_args, **_kwargs: ':1.shell',
+                                      GetConnectionUnixUser=lambda *_args, **_kwargs: os.getuid(),
+                                      GetConnectionUnixProcessID=lambda *_args, **_kwargs: owner_pid)
+        bus = types.SimpleNamespace(get_object=lambda *_args, **_kwargs: names, close=lambda: None)
+        fake = types.SimpleNamespace(bus=types.SimpleNamespace(BusConnection=lambda _address: bus),
+                                     Interface=lambda value, _iface: value)
+        try:
+            with mock.patch.object(Path, 'is_dir', is_dir), mock.patch.object(Path, 'iterdir', iterdir), \
+                    mock.patch.object(core, 'process_start_time', return_value=12345), \
+                    mock.patch.dict(sys.modules, {'dbus': fake}):
+                yield shells, values
+        finally:
+            listener.close()
+            bus_path.unlink()
+
+    def test_headless_discovers_real_wayland_bus_and_custom_xdg(self):
+        with self.headless_shell_fixture() as (_shells, values):
+            with mock.patch.dict(os.environ, {'XDG_DATA_HOME': str(self.root / 'ssh-data'),
+                                              'DBUS_SESSION_BUS_ADDRESS': 'invalid:'}):
+                session = core.active_headless_session()
+        for name in ('XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME',
+                     'XDG_SESSION_TYPE', 'XDG_CURRENT_DESKTOP'):
+            self.assertEqual(session[name], values[name])
+        self.assertEqual(session['DBUS_SESSION_BUS_ADDRESS'],
+                         'unix:path=' + str(self.root / 'runtime/bus'))
+
+    def test_headless_rejects_ambiguous_or_unproven_shell(self):
+        for kwargs, message in (({'count': 2}, 'ambiguous'),
+                                ({'shell_type': 'x11'}, 'GNOME Wayland'),
+                                ({'owner_pid': 999}, 'stable same-user owner'),
+                                ({'data_home': 'relative'}, 'not absolute')):
+            with self.subTest(kwargs=kwargs), self.headless_shell_fixture(**kwargs):
+                with self.assertRaisesRegex(ValueError, message):
+                    core.active_headless_session()
+
+    def test_headless_active_session_routes_to_live_installer(self):
+        session = dict(os.environ, XDG_CONFIG_HOME=str(self.root / 'session-config'),
+                       XDG_DATA_HOME=str(self.root / 'session-data'),
+                       XDG_STATE_HOME=str(self.root / 'session-state'),
+                       XDG_SESSION_TYPE='wayland', XDG_CURRENT_DESKTOP='GNOME',
+                       DBUS_SESSION_BUS_ADDRESS='unix:path=' + str(self.root / 'runtime/bus'))
+        @contextmanager
+        def fake_lock(_path):
+            yield 9
+        with mock.patch.dict(os.environ), \
+                mock.patch.object(sys, 'argv', ['core_install.py', '--python', sys.executable,
+                                                '--run-installer', '--headless']), \
+                mock.patch.object(core, 'active_headless_session', return_value=session), \
+                mock.patch.object(core, 'installation_lock', fake_lock), \
+                mock.patch.object(core.CoreTransaction, 'validate_destinations'), \
+                mock.patch.object(core, 'run_installer', return_value=0) as installer:
+            self.assertEqual(core.main(), 0)
+            self.assertEqual(os.environ['XDG_DATA_HOME'], session['XDG_DATA_HOME'])
+            installer.assert_called_once()
+            self.assertFalse(installer.call_args.args[3])
+
+    def test_live_route_discards_inherited_offline_marker(self):
+        with mock.patch.dict(os.environ, {'SLEEP_DISABLER_HEADLESS': '1'}), \
+                mock.patch.object(core.subprocess, 'Popen') as launch:
+            launch.return_value.wait.return_value = 0
+            self.assertEqual(core.run_installer(self.source, sys.executable, 9), 0)
+            child_env = launch.call_args.kwargs['env']
+            self.assertNotIn('SLEEP_DISABLER_HEADLESS', child_env)
+            self.assertEqual(child_env['SLEEP_DISABLER_INSTALL_LOCK_FD'], '9')
+
     def test_process_start_time_parses_stat_with_parenthesis_in_name(self):
         proc = self.root / '321'
         fields = ['S'] + ['0'] * 18 + ['12345']

@@ -572,6 +572,76 @@ def offline_session_preflight():
             raise ValueError('cannot establish whether GNOME Shell is running: ' + str(error)) from error
 
 
+def active_headless_session():
+    """Find one same-user Wayland Shell and prove its actual user bus identity."""
+    uid = os.getuid()
+    proc = Path('/proc')
+    if not proc.is_dir():
+        return None
+    shells = []
+    try:
+        for entry in proc.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                if entry.stat().st_uid == uid and (entry / 'comm').read_text().strip() == 'gnome-shell':
+                    shells.append(entry)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+    except OSError as error:
+        raise ValueError('cannot enumerate same-user GNOME sessions: ' + str(error)) from error
+    if not shells:
+        return None
+    if len(shells) != 1:
+        raise ValueError('ambiguous same-user GNOME Shell sessions')
+    shell = shells[0]
+    try:
+        start = process_start_time(shell)
+        raw = (shell / 'environ').read_bytes()
+        if process_start_time(shell) != start:
+            raise ValueError('GNOME Shell changed during session discovery')
+        values = {name: process_environment_value(raw, name) for name in
+                  ('HOME', 'XDG_SESSION_TYPE', 'XDG_CURRENT_DESKTOP', 'XDG_RUNTIME_DIR',
+                   'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME')}
+        if values['HOME'] != str(installation_home()) or values['XDG_SESSION_TYPE'] != 'wayland' or \
+                'GNOME' not in values['XDG_CURRENT_DESKTOP'].split(':'):
+            raise ValueError('active GNOME Shell is not the installing user\'s GNOME Wayland session')
+        runtime = Path(values['XDG_RUNTIME_DIR'])
+        bus_path = runtime / 'bus'
+        if not runtime.is_absolute() or not stat.S_ISSOCK(bus_path.lstat().st_mode) or \
+                bus_path.lstat().st_uid != uid:
+            raise ValueError('GNOME session bus is not a same-user socket')
+        for name in ('XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME'):
+            if values[name] and not Path(values[name]).is_absolute():
+                raise ValueError('GNOME Shell ' + name + ' is not absolute')
+        import dbus
+        address = 'unix:path=' + quote(str(bus_path), safe='/')
+        bus = dbus.bus.BusConnection(address)
+        try:
+            names = dbus.Interface(bus.get_object('org.freedesktop.DBus',
+                '/org/freedesktop/DBus', introspect=False), 'org.freedesktop.DBus')
+            owner = str(names.GetNameOwner('org.gnome.Shell', timeout=3))
+            if int(names.GetConnectionUnixUser(owner, timeout=3)) != uid or \
+                    int(names.GetConnectionUnixProcessID(owner, timeout=3)) != int(shell.name) or \
+                    str(names.GetNameOwner('org.gnome.Shell', timeout=3)) != owner or \
+                    process_start_time(shell) != start:
+                raise ValueError('GNOME Shell is not the stable same-user owner of its session bus')
+        finally:
+            bus.close()
+    except Exception as error:
+        raise ValueError('cannot verify active GNOME session: ' + str(error)) from error
+    environment = os.environ.copy()
+    for name in ('XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME'):
+        if values[name]:
+            environment[name] = values[name]
+        else:
+            environment.pop(name, None)
+    environment.update(HOME=values['HOME'], XDG_SESSION_TYPE=values['XDG_SESSION_TYPE'],
+                       XDG_CURRENT_DESKTOP=values['XDG_CURRENT_DESKTOP'],
+                       XDG_RUNTIME_DIR=values['XDG_RUNTIME_DIR'], DBUS_SESSION_BUS_ADDRESS=address)
+    return environment
+
+
 def offline_paths_preflight(transaction):
     home = installation_home()
     if home.stat().st_uid != os.getuid():
@@ -606,6 +676,8 @@ def run_installer(source, python, descriptor, headless=False):
     environment['PYTHON'] = python
     if headless:
         environment['SLEEP_DISABLER_HEADLESS'] = '1'
+    else:
+        environment.pop('SLEEP_DISABLER_HEADLESS', None)
     process = subprocess.Popen(['sh', str(source / 'install.sh'), '--under-install-lock'],
                                env=environment, pass_fds=(descriptor,), start_new_session=True)
     previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
@@ -1152,6 +1224,12 @@ def main():
         print(json.dumps(current) if args.state_json else current.get(args.state_field, ''))
         return 0
     try:
+        if args.run_installer and args.headless:
+            session = active_headless_session()
+            if session is not None:
+                os.environ.clear()
+                os.environ.update(session)
+                args.headless = False
         transaction = CoreTransaction(Path(__file__).resolve().parent, args.python, args.commit_receipt)
         transaction.validate_destinations()
         transaction.program.parent.mkdir(parents=True, exist_ok=True)
