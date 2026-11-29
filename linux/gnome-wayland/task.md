@@ -25,7 +25,12 @@ Architecture decision: use a root-owned system-bus backend with installer-record
 
 - [~] T109: Distinguish a collected transient install bridge from query errors during safe staging cleanup, verify the successful-core/pending-panel outcome, and document a reliable panel activation path with isolated regressions. Depends: T108. Evidence: evidence/T109/
 
-- [~] T110: Investigate unexpected post-upgrade suspend using read-only live state/journals and local migration/inhibitor source audit; identify proven cause and preserve evidence without changing prevention or services. Depends: T108. Evidence: evidence/T110/
+- [~] T110: Cause found: backend crashed ~10 s after READY (private system bus opened per poll in a thread) while the installer had already released the bridge and old agent, so logind attempted suspend with the lid closed. Fix pending. Depends: T108. Evidence: evidence/T110/
+  - [ ] T110.1: Remove the per-poll private-bus thread in system_backend.py read_power/_refresh_power; use async calls on the main-loop bus. Accept: no thread-created bus connections; backend survives 5+ poll cycles under a real dbus-daemon test.
+  - [ ] T110.2: system_install.py keeps the bridge and old agent until the new backend is stable for >=30 s with inhibitors verified, and rolls back to the old agent if it is not. Accept: isolated regressions for crash-after-READY, crash-loop and success paths.
+  - [ ] T110.3: Prevent inhibitor gaps across backend restarts (e.g. bridge/hold until restart proven, Restart policy). Accept: documented design plus regression.
+  - [ ] T110.4: Regression running the backend poll loop under a real private dbus-daemon for >3 cycles. Accept: test fails on pre-fix code, passes after.
+  - [ ] T110.5: Explain why sleep-disablerctl reports systemBackendState unavailable (NoReply) while backend inhibitors are held; fix if a code defect. Accept: cause recorded in evidence, regression if fixed.
 
 ## Configurable lock behavior (2026-10-24)
 
