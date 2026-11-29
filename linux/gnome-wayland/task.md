@@ -1,5 +1,11 @@
 # GNOME Wayland plan 0.8 implementation ledger
 
+## Environment
+
+Work directly in the main checkout; never create a worktree or second checkout. Implement and test locally with isolated fake buses; do not issue live sleep, reboot, or lid tests. Remote access command, if needed: `ssh kali`; use tmux and preserve active prevention throughout any deployment.
+
+- [~] T100: Preserve Linux preferences and the top switch across process restart/reboot; battery-failsafe sleep clears only the top switch. Accept: isolated restart, failsafe and preference regressions pass, documentation matches behavior. Depends: none. Evidence: evidence/T100/
+
 ## Configurable lock behavior (2026-10-24)
 
 Pre-push verification: 398 isolated Python tests completed successfully (one existing systemd-verifier sandbox skip), including 225 agent, 85 core installer, 44 user installer, and 17 shortcut-guard tests. The GJS panel callback/lifecycle/error and suspend-hook harnesses passed with fake UI/bus objects. No host sleep operation was issued. Node is unavailable here, so the separate Node harness was not rerun; GJS exercised the extension callbacks. These results do not replace live Shell or hardware checks.
