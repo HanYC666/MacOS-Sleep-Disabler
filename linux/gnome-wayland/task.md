@@ -5,6 +5,7 @@
 Work directly in the main checkout; never create a worktree or second checkout. Implement and test locally with isolated fake buses; do not issue live sleep, reboot, or lid tests. Deployment restriction: "dont install on kali yet". Remote access command: `ssh kali`; use tmux and preserve active prevention throughout any deployment. Current incident: "ok now u just completely messed it up, my laptop was on disabler active and now its slept". Stop installer work; use the previously authorized SSH access only for read-only incident diagnostics, with no installation, restart, prevention toggle, suspend, reboot, or lid tests.
 User report (2026-11-29): "i made it to make a version that would survive reboots so load a systemd service before the gnome starts which causes automatic suspends. but the current installer after running just ended up making my system suspend cuz the laptio was in close lid stay awake mode running a previous stable version." Installer output ended with "Installer bridge state could not be verified; staged code retained at /var/lib/sleep-disabler/.stage.5366Ze7o".
 - kali power: AC, max 2 parallel jobs
+User instruction (2026-11-29): "double check please. make sure i xan pull the repo, rerun install script with headless param then hust get it working straight wmaway". The user runs the installer (sudo needs their password); agents stay read-only on kali.
 
 - [x] T100: Preserve Linux preferences and the top switch across process restart/reboot; battery-failsafe sleep clears only the top switch. Accept: isolated restart, failsafe and preference regressions pass, documentation matches behavior. Depends: none. Evidence: evidence/T100/
 
@@ -31,6 +32,8 @@ Architecture decision: use a root-owned system-bus backend with installer-record
   - [~] T110.3: Status: ExecStopPost gap holder fake-tested; needs attended kill -9 check with systemd-inhibit --list. Prevent inhibitor gaps across backend restarts (e.g. bridge/hold until restart proven, Restart policy). Accept: documented design plus regression.
   - [x] T110.4: Regression running the backend poll loop under a real private dbus-daemon for >3 cycles. Accept: test fails on pre-fix code, passes after.
   - [~] T110.5: Status: attributed to the thread/private-bus defect; unverified on deployment. Explain why sleep-disablerctl reports systemBackendState unavailable (NoReply) while backend inhibitors are held; fix if a code defect. Accept: cause recorded in evidence, regression if fixed.
+
+- [ ] T111: Upgrade-path audit: from the current kali state, `git pull` then `./install.sh --headless` must succeed first time and keep sleep and lid blocks held throughout. Accept: regressions for the exact kali state (hung 0.8.0 backend answering NoReply while holding inhibitors, retained /var/lib/sleep-disabler/.stage.*, prevention desired, lid closed, panel inactive, unverifiable bridge state); runtime version bumped so readiness proves new code; evidence lists each installer step and what holds inhibitors during it. Depends: T110. Evidence: evidence/T111/
 
 ## Configurable lock behavior (2026-10-24)
 
