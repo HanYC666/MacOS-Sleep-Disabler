@@ -1,13 +1,16 @@
 """Isolated installer transaction tests using a temporary HOME and command stubs."""
 
 import json
+import importlib.util
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 
 SOURCE = Path(__file__).parents[1]
@@ -26,6 +29,15 @@ class InstallerTests(unittest.TestCase):
         self.home.mkdir()
         self.stubs.mkdir()
         shutil.copytree(SOURCE, self.source)
+        (self.source / 'dbus.py').write_text('''import os, types
+class FakeBus:
+    def __init__(self, address): self.address = address
+    def get_object(self, *args, **kwargs): return self
+    def NameHasOwner(self, name, **kwargs): return name in os.environ.get('FAKE_BUS_OWNERS', '').split(',')
+    def close(self): pass
+bus = types.SimpleNamespace(BusConnection=FakeBus)
+Interface = lambda value, interface: value
+''')
         helper = self.source / 'core_install.py'
         helper.write_text(helper.read_text().replace('READINESS_DELAY = 1', 'READINESS_DELAY = 0')
                           .replace('def main():', '''def preflight_discovery():
@@ -47,7 +59,7 @@ args = sys.argv[1:]
 with (home / '.fake-sudo-commands').open('a') as stream:
     stream.write(' '.join(args) + '\\n')
 if args == ['-v']:
-    sys.exit(0)
+    sys.exit(1 if os.environ.get('FAIL_SUDO_AUTH') == '1' else 0)
 if args == ['/usr/bin/install', '-d', '-m', '0700', '/var/lib/sleep-disabler']:
     sys.exit(0)
 if args == ['/usr/bin/systemctl', 'is-active', '--quiet', 'sleep-disabler-install-bridge.service']:
@@ -64,7 +76,7 @@ if len(args) == 4 and args[:2] == ['/usr/bin/python3', '-I'] and args[3] in ('pr
     stage = pathlib.Path(args[2]).parent
     if stage.parent == home and stage.name.startswith('.stage.') and pathlib.Path(args[2]).name == 'system_install.py':
         json.load(sys.stdin)
-        sys.exit(0)
+        sys.exit(1 if os.environ.get('FAIL_SUDO_' + args[3].upper()) == '1' else 0)
 if len(args) == 7 and args[0] == '/usr/bin/find' and args[2:] == ['-maxdepth', '1', '-type', 'f', '-delete']:
     stage = pathlib.Path(args[1])
     if stage.parent == home and stage.name.startswith('.stage.'):
@@ -158,7 +170,7 @@ print(json.dumps({{'agentRuntimeVersion': version, 'apiVersion': api,
 if [ "$1" = "-c" ]; then
     case "$2" in
       'import dbus, gi') exit "${{FAIL_IMPORT:-0}}";;
-      '# sleep-disabler-install-state'*) exec "{self.stubs}/installer-state";;
+      '# sleep-disabler-install-state'*) : > "$HOME/.session-state-probed"; exec "{self.stubs}/installer-state";;
     esac
 fi
 exec "{self.real_python}" "$@"
@@ -248,7 +260,7 @@ exec /bin/mv "$@"
         (self.target / 'old-marker').write_text('working previous extension')
         (self.target / 'metadata.json').write_text(json.dumps({'uuid': UUID, 'version': 1}))
 
-    def run_installer(self, **changes):
+    def run_installer(self, *, arguments=(), **changes):
         env = os.environ.copy()
         env.update({
             'HOME': str(self.home),
@@ -271,9 +283,219 @@ exec /bin/mv "$@"
         if shutil.which('sudo', path=env['PATH']) != str(self.stubs / 'sudo'):
             raise AssertionError('installer test PATH could resolve host sudo')
         return subprocess.run(
-            ['sh', str(self.source / 'install.sh')],
+            ['sh', str(self.source / 'install.sh'), *arguments],
             env=env, stdin=subprocess.DEVNULL, text=True, capture_output=True,
             check=False, timeout=90)
+
+    def test_explicit_headless_stages_next_login_without_user_bus(self):
+        result = self.run_installer(arguments=('--headless',), DBUS_SESSION_BUS_ADDRESS='',
+                                    XDG_CURRENT_DESKTOP='', XDG_SESSION_TYPE='tty')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('runtime status is unverified', result.stdout)
+        self.assertTrue((self.home / '.local/lib/sleep-disabler-gnome/agent.py').exists())
+        self.assertTrue((self.home / '.config/systemd/user/sleep-disabler-gnome.service').exists())
+        self.assertTrue(self.target.joinpath('extension.js').exists())
+        autostart = self.home / '.config/autostart/sleep-disabler-enable.desktop'
+        self.assertIn('OnlyShowIn=GNOME;', autostart.read_text())
+        self.assertIn(str(self.home / '.local/lib/sleep-disabler-gnome/panel_autostart.py'),
+                      autostart.read_text())
+        link = self.home / '.config/systemd/user/graphical-session.target.wants/sleep-disabler-gnome.service'
+        self.assertEqual(os.readlink(link), str(self.home / '.config/systemd/user/sleep-disabler-gnome.service'))
+        self.assertFalse((self.home / '.service-commands').exists())
+        self.assertFalse((self.home / '.gnome-test-enable-count').exists())
+        self.assertFalse((self.home / '.session-state-probed').exists())
+
+    def test_next_login_autostart_enables_exact_staged_panel(self):
+        config = self.root / 'custom-config'
+        data = self.root / 'custom-data'
+        result = self.run_installer(arguments=('--headless',), DBUS_SESSION_BUS_ADDRESS='',
+                                    XDG_CURRENT_DESKTOP='', XDG_SESSION_TYPE='tty',
+                                    XDG_CONFIG_HOME=config, XDG_DATA_HOME=data)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        target = data / 'gnome-shell/extensions/sleep-disabler@local'
+        helper = self.home / '.local/lib/sleep-disabler-gnome/panel_autostart.py'
+        desktop = config / 'autostart/sleep-disabler-enable.desktop'
+        self.assertIn(str(target), desktop.read_text())
+        env = dict(os.environ, HOME=str(self.home), XDG_DATA_HOME=str(data),
+                   XDG_CONFIG_HOME=str(config), XDG_CURRENT_DESKTOP='GNOME',
+                   XDG_SESSION_TYPE='wayland', PYTHON_REAL=self.real_python,
+                   PATH=str(self.stubs) + os.pathsep + os.environ.get('PATH', ''))
+        enabled = subprocess.run([self.real_python, str(helper), str(target)], env=env,
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+        self.assertEqual(enabled.returncode, 0, enabled.stderr)
+        self.assertTrue((self.home / '.gnome-test-enabled').exists())
+        wrong = subprocess.run([self.real_python, str(helper), str(target)],
+                               env=dict(env, XDG_DATA_HOME=str(self.data)),
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+        self.assertEqual(wrong.returncode, 1)
+
+    def test_login_helper_does_not_claim_enabled_but_inactive_panel(self):
+        result = self.run_installer(arguments=('--headless',), DBUS_SESSION_BUS_ADDRESS='',
+                                    XDG_CURRENT_DESKTOP='', XDG_SESSION_TYPE='tty')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        helper = self.home / '.local/lib/sleep-disabler-gnome/panel_autostart.py'
+        helper.write_text(helper.read_text().replace('time.sleep(2)', 'time.sleep(0)'))
+        env = dict(os.environ, HOME=str(self.home), XDG_DATA_HOME=str(self.data),
+                   XDG_CURRENT_DESKTOP='GNOME', XDG_SESSION_TYPE='wayland',
+                   FAIL_ACTIVE='1', PYTHON_REAL=self.real_python,
+                   PATH=str(self.stubs) + os.pathsep + os.environ.get('PATH', ''))
+        pending = subprocess.run([self.real_python, str(helper), str(self.target)], env=env,
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+        self.assertEqual(pending.returncode, 1)
+        self.assertTrue((self.home / '.gnome-test-enabled').exists())
+
+    def test_login_helper_requires_exact_registered_runtime_when_bus_available(self):
+        spec = importlib.util.spec_from_file_location('panel_autostart_test', SOURCE / 'panel_autostart.py')
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        state = {'panelRuntimeRegistered': False, 'panelRuntimeVersion': '9'}
+        app = types.SimpleNamespace(GetState=lambda **_kwargs: state)
+        bus = types.SimpleNamespace(get_object=lambda *_args, **_kwargs: app)
+        fake = types.SimpleNamespace(SessionBus=lambda: bus, Interface=lambda value, _iface: value)
+        with mock.patch.dict(sys.modules, {'dbus': fake}):
+            self.assertFalse(helper.runtime_registered(9))
+            state['panelRuntimeRegistered'] = True
+            self.assertTrue(helper.runtime_registered(9))
+            self.assertFalse(helper.runtime_registered(8))
+
+    def test_automatic_headless_detection(self):
+        result = self.run_installer(DBUS_SESSION_BUS_ADDRESS='', XDG_CURRENT_DESKTOP='',
+                                    XDG_SESSION_TYPE='tty')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_headless_rejects_active_shell_before_sudo(self):
+        result = self.run_installer(arguments=('--headless',), XDG_CURRENT_DESKTOP='',
+                                    XDG_SESSION_TYPE='tty', FAKE_BUS_OWNERS='org.gnome.Shell')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('org.gnome.Shell is active', result.stderr)
+        self.assertFalse((self.home / '.fake-sudo-commands').exists())
+
+    def test_headless_allows_idle_ssh_bus_without_session_start(self):
+        result = self.run_installer(arguments=('--headless',), XDG_CURRENT_DESKTOP='',
+                                    XDG_SESSION_TYPE='tty', FAKE_BUS_OWNERS='')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.home / '.service-commands').exists())
+        self.assertFalse((self.home / '.gnome-test-enable-count').exists())
+        self.assertFalse((self.home / '.session-state-probed').exists())
+
+    def test_headless_rejects_active_agent_before_sudo(self):
+        result = self.run_installer(arguments=('--headless',), XDG_CURRENT_DESKTOP='',
+                                    XDG_SESSION_TYPE='tty', FAKE_BUS_OWNERS='org.sleepdisabler.App')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('org.sleepdisabler.App is active', result.stderr)
+        self.assertFalse((self.home / '.fake-sudo-commands').exists())
+
+    def test_headless_sudo_failure_and_backend_prepare_failure_leave_user_files_untouched(self):
+        for failure in ('FAIL_SUDO_AUTH', 'FAIL_SUDO_PREPARE'):
+            with self.subTest(failure=failure):
+                result = self.run_installer(arguments=('--headless',), DBUS_SESSION_BUS_ADDRESS='',
+                                            XDG_CURRENT_DESKTOP='', XDG_SESSION_TYPE='tty', **{failure: '1'})
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertFalse((self.home / '.local/lib/sleep-disabler-gnome/agent.py').exists())
+                self.assertFalse(self.target.exists())
+
+    def test_headless_rejects_foreign_enablement_link(self):
+        wants = self.home / '.config/systemd/user/graphical-session.target.wants'
+        wants.mkdir(parents=True)
+        (wants / 'sleep-disabler-gnome.service').symlink_to('/tmp/foreign.service')
+        result = self.run_installer(arguments=('--headless',), DBUS_SESSION_BUS_ADDRESS='',
+                                    XDG_CURRENT_DESKTOP='', XDG_SESSION_TYPE='tty')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('unmanaged or shadowed', result.stderr)
+        self.assertEqual(os.readlink(wants / 'sleep-disabler-gnome.service'), '/tmp/foreign.service')
+        self.assertFalse((self.home / '.fake-sudo-commands').exists())
+
+    def test_headless_rejects_relative_xdg_and_unmanaged_autostart_before_sudo(self):
+        relative = self.run_installer(arguments=('--headless',), DBUS_SESSION_BUS_ADDRESS='',
+                                      XDG_CURRENT_DESKTOP='', XDG_SESSION_TYPE='tty',
+                                      XDG_DATA_HOME='relative-data')
+        self.assertEqual(relative.returncode, 1)
+        self.assertIn('XDG_DATA_HOME must be an absolute path', relative.stderr)
+        self.assertFalse((self.home / '.fake-sudo-commands').exists())
+        autostart = self.home / '.config/autostart/sleep-disabler-enable.desktop'
+        autostart.parent.mkdir(parents=True)
+        autostart.write_text('[Desktop Entry]\nExec=foreign\n')
+        unmanaged = self.run_installer(arguments=('--headless',), DBUS_SESSION_BUS_ADDRESS='',
+                                       XDG_CURRENT_DESKTOP='', XDG_SESSION_TYPE='tty')
+        self.assertEqual(unmanaged.returncode, 1)
+        self.assertIn('unmanaged panel autostart', unmanaged.stderr)
+        self.assertFalse((self.home / '.fake-sudo-commands').exists())
+
+    def test_headless_panel_switch_failure_restores_prior_user_files(self):
+        args = {'arguments': ('--headless',), 'DBUS_SESSION_BUS_ADDRESS': '',
+                'XDG_CURRENT_DESKTOP': '', 'XDG_SESSION_TYPE': 'tty'}
+        first = self.run_installer(**args)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        agent = self.home / '.local/lib/sleep-disabler-gnome/agent.py'
+        original_agent = agent.read_bytes()
+        original_panel = (self.target / 'extension.js').read_bytes()
+        helper = self.source / 'core_install.py'
+        source = helper.read_text()
+        before, separator, after = source.rpartition('            self.acknowledge_commit(version, api)')
+        self.assertTrue(separator)
+        before = before.replace('                staged.rename(target)\n',
+                                "                if target == panel: raise OSError('injected panel switch failure')\n"
+                                '                staged.rename(target)\n')
+        helper.write_text(before + separator + after)
+        failed = self.run_installer(**args)
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn('injected panel switch failure', failed.stderr)
+        self.assertEqual(agent.read_bytes(), original_agent)
+        self.assertEqual((self.target / 'extension.js').read_bytes(), original_panel)
+        record_dir = self.home / '.local/lib'
+        self.assertFalse((record_dir / '.sleep-disabler-core-transaction.json').exists())
+        self.assertEqual(len(list(record_dir.glob('.sleep-disabler-core-transaction.json.rolled-back.*'))), 1)
+
+    def test_headless_sigterm_during_switch_restores_and_archives_verified_rollback(self):
+        args = {'arguments': ('--headless',), 'DBUS_SESSION_BUS_ADDRESS': '',
+                'XDG_CURRENT_DESKTOP': '', 'XDG_SESSION_TYPE': 'tty'}
+        first = self.run_installer(**args)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        original_agent = (self.home / '.local/lib/sleep-disabler-gnome/agent.py').read_bytes()
+        original_panel = (self.target / 'extension.js').read_bytes()
+        helper = self.source / 'core_install.py'
+        source = helper.read_text()
+        before, separator, after = source.rpartition('            self.acknowledge_commit(version, api)')
+        self.assertTrue(separator)
+        before = before.replace('                staged.rename(target)\n',
+                                '                if target == panel: signal.raise_signal(signal.SIGTERM)\n'
+                                '                staged.rename(target)\n')
+        helper.write_text(before + separator + after)
+        failed = self.run_installer(**args)
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn('installation interrupted by signal', failed.stderr)
+        self.assertEqual((self.home / '.local/lib/sleep-disabler-gnome/agent.py').read_bytes(), original_agent)
+        self.assertEqual((self.target / 'extension.js').read_bytes(), original_panel)
+        record_dir = self.home / '.local/lib'
+        self.assertFalse((record_dir / '.sleep-disabler-core-transaction.json').exists())
+        self.assertEqual(len(list(record_dir.glob('.sleep-disabler-core-transaction.json.rolled-back.*'))), 1)
+
+    def test_headless_partial_rollback_retains_recovery_record(self):
+        args = {'arguments': ('--headless',), 'DBUS_SESSION_BUS_ADDRESS': '',
+                'XDG_CURRENT_DESKTOP': '', 'XDG_SESSION_TYPE': 'tty'}
+        first = self.run_installer(**args)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        helper = self.source / 'core_install.py'
+        source = helper.read_text()
+        before, separator, after = source.rpartition('            self.acknowledge_commit(version, api)')
+        self.assertTrue(separator)
+        before = before.replace('                staged.rename(target)\n',
+                                "                if target == panel: raise OSError('injected switch failure')\n"
+                                '                staged.rename(target)\n')
+        after = after.replace('                    if backup and backup.exists():\n                        backup.rename(target)\n',
+                              "                    if backup and backup.exists():\n"
+                              "                        if target == panel: raise OSError('injected restore failure')\n"
+                              '                        backup.rename(target)\n')
+        helper.write_text(before + separator + after)
+        failed = self.run_installer(**args)
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn('Offline rollback unproven; transaction record retained', failed.stderr)
+        record_dir = self.home / '.local/lib'
+        self.assertTrue((record_dir / '.sleep-disabler-core-transaction.json').exists())
+        self.assertFalse(list(record_dir.glob('.sleep-disabler-core-transaction.json.rolled-back.*')))
+        retry = self.run_installer(**args)
+        self.assertEqual(retry.returncode, 1)
+        self.assertIn('unfinished core transaction', retry.stderr)
 
     def assert_agent_preserved(self):
         self.assertTrue((self.home / '.local/lib/sleep-disabler-gnome/agent.py').is_file())

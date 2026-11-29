@@ -223,6 +223,28 @@ class CoreTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Session discovery preflight unavailable'):
                 core.preflight_discovery()
 
+    def test_offline_preflight_rejects_same_user_shell_without_bus(self):
+        process = Path('/proc/4567')
+        original_is_dir = Path.is_dir
+        original_stat = Path.stat
+        original_read = Path.read_text
+        def is_dir(path):
+            return True if str(path) == '/proc' else original_is_dir(path)
+        def stat(path, *args, **kwargs):
+            return types.SimpleNamespace(st_uid=os.getuid()) if path == process else \
+                original_stat(path, *args, **kwargs)
+        def read(path, *args, **kwargs):
+            return 'gnome-shell\n' if path == process / 'comm' else \
+                original_read(path, *args, **kwargs)
+        with mock.patch.dict(os.environ, {'DBUS_SESSION_BUS_ADDRESS': '',
+                                          'XDG_RUNTIME_DIR': str(self.root / 'empty-runtime')}), \
+                mock.patch.object(Path, 'is_dir', is_dir), \
+                mock.patch.object(Path, 'iterdir', return_value=iter([process])), \
+                mock.patch.object(Path, 'stat', stat), \
+                mock.patch.object(Path, 'read_text', read):
+            with self.assertRaisesRegex(ValueError, 'GNOME Shell is running'):
+                core.offline_session_preflight()
+
     def test_discovery_preflight_rejects_shadowed_extension(self):
         data = self.root / 'shell-data'
         fake_bus, fake_proc = self.discovery_fixture(

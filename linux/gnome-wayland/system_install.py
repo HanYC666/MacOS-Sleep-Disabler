@@ -377,6 +377,15 @@ def finalize(uid, settings):
         return
     if marker.get('owner_uid') != uid:
         raise ValueError('migration belongs to a different UID')
+    desired = validate(marker.get('settings'))
+    installed_uid, current = Store().load()
+    if installed_uid != uid:
+        raise ValueError('migration state belongs to a different UID')
+    # A retry must never replay an old user preference over settings changed
+    # through the canonical backend since the initial prepare.
+    if current != dict(desired, prevention_enabled=True):
+        MIGRATION.unlink()
+        return
     import dbus
     bus = dbus.SystemBus(private=True)
     try:
@@ -384,7 +393,9 @@ def finalize(uid, settings):
                                '/org/freedesktop/DBus'), 'org.freedesktop.DBus')
         owner = str(names.GetNameOwner('org.sleepdisabler.System', timeout=2))
         dbus.Interface(bus.get_object(owner, '/org/sleepdisabler/System', introspect=False),
-                       'org.sleepdisabler.System1').FinalizeMigration(json.dumps(settings), timeout=5)
+                       'org.sleepdisabler.System1').FinalizeMigration(
+                           json.dumps(dict(desired, prevention_enabled=True)),
+                           json.dumps(desired), timeout=5)
     finally:
         bus.close()
     MIGRATION.unlink()

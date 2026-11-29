@@ -85,6 +85,39 @@ class SystemInstallTests(unittest.TestCase):
         self.assertTrue(state['settings']['prevention_enabled'])
         self.assertEqual(len(self.digests), 1)
 
+    def test_retry_finalization_preserves_canonical_settings_over_stale_preferences(self):
+        marker = self.root / 'migration.json'
+        desired = installer.validate({'prevention_enabled': False, 'threshold': 20})
+        marker.write_text(json.dumps({'owner_uid': self.uid, 'settings': desired}))
+        canonical = dict(desired, threshold=35, prevention_enabled=True)
+        with mock.patch.object(installer, 'MIGRATION', marker), \
+                mock.patch.object(installer, 'protected'), \
+                mock.patch.object(installer, 'Store') as store:
+            store.return_value.load.return_value = (self.uid, canonical)
+            installer.finalize(self.uid, desired)
+        self.assertFalse(marker.exists())
+
+    def test_pending_initial_migration_uses_recorded_desired_not_new_legacy_snapshot(self):
+        marker = self.root / 'migration.json'
+        desired = installer.validate({'prevention_enabled': False, 'threshold': 20})
+        marker.write_text(json.dumps({'owner_uid': self.uid, 'settings': desired}))
+        calls = []
+        bus = types.SimpleNamespace(get_object=lambda *_args, **_kwargs: object(),
+                                    close=lambda: None)
+        names = types.SimpleNamespace(GetNameOwner=lambda *_args, **_kwargs: ':1.backend')
+        api = types.SimpleNamespace(FinalizeMigration=lambda expected, value, **_kwargs:
+                                    calls.append((json.loads(expected), json.loads(value))))
+        fake_dbus = types.SimpleNamespace(SystemBus=lambda **_kwargs: bus,
+                                          Interface=lambda _obj, name: names if name == 'org.freedesktop.DBus' else api)
+        with mock.patch.object(installer, 'MIGRATION', marker), \
+                mock.patch.object(installer, 'protected'), \
+                mock.patch.object(installer, 'Store') as store, \
+                mock.patch.dict(sys.modules, {'dbus': fake_dbus}):
+            store.return_value.load.return_value = (self.uid, dict(desired, prevention_enabled=True))
+            installer.finalize(self.uid, dict(desired, threshold=42))
+        self.assertEqual(calls, [(dict(desired, prevention_enabled=True), desired)])
+        self.assertFalse(marker.exists())
+
     def test_upgrade_failure_restores_active_enabled_backend_under_bridge(self):
         self.install()
         program = self.root / 'usr/local/libexec/sleep-disabler/system_backend.py'

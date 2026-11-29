@@ -1,5 +1,6 @@
 """Isolated boot authority and intentional sleep checks; no real buses or sleep."""
 import types
+import json
 import unittest
 from unittest import mock
 
@@ -38,6 +39,28 @@ class BackendTests(unittest.TestCase):
         b.StateChanged = mock.Mock()
         b.SuspendPreparationDone = mock.Mock()
         b.PrepareSuspend = mock.Mock()
+
+    def test_migration_compare_and_save_rejects_racing_canonical_change(self):
+        b = self.backend
+        expected = module.validate({'prevention_enabled': True, 'threshold': 20})
+        desired = dict(expected, prevention_enabled=False)
+        b.settings = dict(expected, threshold=35)
+        b.store = types.SimpleNamespace(save=mock.Mock())
+        b._acquire = mock.Mock()
+        b.bus = types.SimpleNamespace(get_object=lambda *_args, **_kwargs: object())
+        names = types.SimpleNamespace(GetConnectionUnixUser=lambda *_args, **_kwargs: 0)
+        with mock.patch.object(module.dbus, 'Interface', return_value=names, create=True):
+            applied = b.FinalizeMigration(json.dumps(expected), json.dumps(desired), sender=':1.root')
+        self.assertFalse(applied)
+        self.assertEqual(b.settings['threshold'], 35)
+        b.store.save.assert_not_called()
+        b._acquire.assert_not_called()
+        b.settings = expected
+        with mock.patch.object(module.dbus, 'Interface', return_value=names, create=True):
+            applied = b.FinalizeMigration(json.dumps(expected), json.dumps(desired), sender=':1.root')
+        self.assertTrue(applied)
+        b.store.save.assert_called_once_with(b.owner_uid, desired)
+        b._acquire.assert_called_once()
 
     def test_failsafe_pre_dispatch_failure_retries_with_bounded_backoff(self):
         b = self.backend

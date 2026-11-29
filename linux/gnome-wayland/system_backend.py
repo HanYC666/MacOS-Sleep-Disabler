@@ -567,16 +567,22 @@ class Backend(dbus.service.Object):
     def SuspendPreparationDone(self, dispatched):
         pass
 
-    @dbus.service.method(IFACE, in_signature='s', out_signature='', sender_keyword='sender')
-    def FinalizeMigration(self, serialized, sender=None):
+    @dbus.service.method(IFACE, in_signature='ss', out_signature='b', sender_keyword='sender')
+    def FinalizeMigration(self, expected_serialized, desired_serialized, sender=None):
         names = dbus.Interface(self.bus.get_object('org.freedesktop.DBus',
                                '/org/freedesktop/DBus'), 'org.freedesktop.DBus')
         if int(names.GetConnectionUnixUser(sender, timeout=2)) != 0:
             raise dbus.DBusException('administrator required', name=IFACE + '.AccessDenied')
-        values = validate(json.loads(str(serialized)))
+        expected = validate(json.loads(str(expected_serialized)))
+        values = validate(json.loads(str(desired_serialized)))
+        # All mutations run on this backend's serialized main loop. Compare
+        # immediately before saving so a concurrent user change wins.
+        if self.settings != expected:
+            return False
         self._save(values)
         self._acquire()
         self.StateChanged(self.GetState())
+        return True
 
     @dbus.service.signal(IFACE, signature='a{sv}')
     def StateChanged(self, state):
