@@ -68,7 +68,7 @@ DEFINITE_SUSPEND_REJECTIONS = frozenset((
     'org.freedesktop.login1.OperationInProgress',
 ))
 LOG = logging.getLogger("sleep-disabler")
-AGENT_RUNTIME_VERSION = "0.8.0"
+AGENT_RUNTIME_VERSION = "0.8.1"
 API_VERSION = 8
 SYSTEM_BACKEND = 'org.sleepdisabler.System'
 SYSTEM_PATH = '/org/sleepdisabler/System'

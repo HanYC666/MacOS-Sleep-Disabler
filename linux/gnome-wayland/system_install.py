@@ -41,6 +41,8 @@ MIGRATION = Path('/var/lib/sleep-disabler/migration.json')
 LOCK = Path('/var/lib/sleep-disabler/install.lock')
 STABLE_SECONDS = 30
 STABLE_INTERVAL = 2
+BACKEND_VERSION = 2
+SYSTEMCTL_TIMEOUT = 60
 MARKER = '# Managed by Sleep Disabler system backend v1\n'
 POLICY_BYTES = b'''<!-- Managed by Sleep Disabler system backend v1 -->
 <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
@@ -83,12 +85,12 @@ def run(*args, timeout=30):
 
 
 def systemctl(*args):
-    run('/usr/bin/systemctl', *args)
+    run('/usr/bin/systemctl', *args, timeout=SYSTEMCTL_TIMEOUT)
 
 
 def service_snapshot():
     result = subprocess.run(('/usr/bin/systemctl', 'show', UNIT, '--property=ActiveState',
-        '--property=UnitFileState', '--property=MainPID', '--property=NeedDaemonReload'),
+        '--property=UnitFileState', '--property=MainPID', '--property=NeedDaemonReload', '--property=NRestarts'),
         check=True, capture_output=True, text=True, timeout=10)
     values = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
     return {'active': values.get('ActiveState') == 'active',
@@ -104,7 +106,11 @@ class Bridge:
         active = subprocess.run(('/usr/bin/systemctl', 'is-active', '--quiet', BRIDGE_UNIT),
                                 timeout=5).returncode == 0
         if active:
-            raise RuntimeError('prior installer bridge remains active; recover it first')
+            # A bridge left by an interrupted run still holds the blocks; adopt it only
+            # when its inhibitors are proven, otherwise refuse.
+            if not bridge_ready():
+                raise RuntimeError('prior installer bridge remains active; recover it first')
+            return self
         run('/usr/bin/systemd-run', '--unit=' + BRIDGE_UNIT, '--collect',
             '--property=Type=notify', '--property=NotifyAccess=main',
             '--property=TimeoutStartSec=15', '--property=Restart=no',
@@ -188,7 +194,9 @@ def backend_ready(expected_uid, digest, previous_pid=0):
             return False
         state = dbus.Interface(bus.get_object(owner, '/org/sleepdisabler/System',
             introspect=False), 'org.sleepdisabler.System1').GetState(timeout=2)
-        if not (int(state['backendVersion']) == 1 and int(state['ownerUID']) == expected_uid and
+        # Only the new code must report the new version; a rollback proves the old digest.
+        wanted = BACKEND_VERSION if digest == build_digest() else None
+        if not ((wanted is None or int(state['backendVersion']) == wanted) and int(state['ownerUID']) == expected_uid and
                 str(state['buildDigest']) == digest and bool(state['ready']) and
                 (not bool(state['desired']) or bool(state['enabled'])) and
                 (not bool(state['desired']) or not bool(state['lidMode']) or
@@ -212,6 +220,18 @@ def backend_ready(expected_uid, digest, previous_pid=0):
         bus.close()
 
 
+def _tolerant(ready, *args):
+    # A hung or restarting backend answers NoReply/timeouts; that means not ready yet.
+    try:
+        return ready(*args)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    except Exception as exc:
+        if type(exc).__name__ == 'DBusException':
+            return False
+        raise
+
+
 def destinations(source=SOURCE, root=Path('/')):
     result = {
         root / ROOT_PROGRAM.relative_to('/') / 'backend_state.py':
@@ -231,7 +251,7 @@ def destinations(source=SOURCE, root=Path('/')):
 def install(uid, settings, *, source=SOURCE, root=Path('/'), execute=systemctl,
             bus_reload=reload_bus, ready=backend_ready, snapshot=service_snapshot,
             bridge_factory=Bridge, stable_seconds=STABLE_SECONDS, stable_interval=STABLE_INTERVAL,
-            sleeper=time.sleep, clock=time.monotonic):
+            sleeper=time.sleep, clock=time.monotonic, progress=None):
     """Fake root/commands may be injected by isolated tests only."""
     settings = validate(settings)
     targets = destinations(source, root)
@@ -283,9 +303,26 @@ def install(uid, settings, *, source=SOURCE, root=Path('/'), execute=systemctl,
         receipt.write_text(json.dumps({'status': status, 'targets': [str(p) for p in targets]}))
         receipt.chmod(0o600)
     record('deploying')
+    if progress is None:
+        def progress(message):
+            print(message, file=sys.stderr, flush=True)
     bridge = bridge_factory()
     bridge.__enter__()
     release_bridge = False
+    # Once the bridge holds the blocks, an interrupt must not abort the replacement or
+    # start a rollback half-way: defer it until the transaction is settled.
+    deferred = []
+    saved_handlers = {}
+    def defer(signum, _frame):
+        deferred.append(signum)
+        progress('Interrupt deferred: backend replacement is in progress and must finish '
+                 'verification; the sleep and lid blocks stay held.')
+    try:
+        for name in ('SIGINT', 'SIGTERM', 'SIGHUP'):
+            number = getattr(signal, name)
+            saved_handlers[number] = signal.signal(number, defer)
+    except ValueError:
+        saved_handlers = {}
     try:
         store = Store(state_path)
         if old_state is None:
@@ -320,7 +357,7 @@ def install(uid, settings, *, source=SOURCE, root=Path('/'), execute=systemctl,
         execute('enable', UNIT)
         execute('restart', UNIT)
         deadline = time.monotonic() + 25
-        while not ready(uid, new_digest, old_service['pid']):
+        while not _tolerant(ready, uid, new_digest, old_service['pid']):
             if time.monotonic() >= deadline:
                 raise RuntimeError('system backend readiness was not proven')
             time.sleep(0.25)
@@ -328,7 +365,11 @@ def install(uid, settings, *, source=SOURCE, root=Path('/'), execute=systemctl,
         # no inhibitor once the bridge and old agent are gone. Require continuous health
         # (same PID, no restarts, inhibitors held) before the bridge is released.
         first = snapshot()
-        stable_until = clock() + stable_seconds
+        window_start = clock()
+        stable_until = window_start + stable_seconds
+        reported = -1
+        progress('Backend started; verifying stability for %ds. Do not interrupt.' %
+                 stable_seconds)
         while True:
             try:
                 healthy = ready(uid, new_digest, old_service['pid'])
@@ -338,6 +379,11 @@ def install(uid, settings, *, source=SOURCE, root=Path('/'), execute=systemctl,
             if (not healthy or not current['active'] or current['pid'] != first['pid'] or
                     current.get('restarts', 0) != first.get('restarts', 0)):
                 raise RuntimeError('system backend was not stable after readiness')
+            elapsed = int(clock() - window_start)
+            if elapsed // 5 != reported:
+                reported = elapsed // 5
+                progress('Verifying backend stability (%ds/%ds)...' %
+                         (min(elapsed, stable_seconds), stable_seconds))
             if clock() >= stable_until:
                 break
             sleeper(stable_interval)
@@ -366,7 +412,7 @@ def install(uid, settings, *, source=SOURCE, root=Path('/'), execute=systemctl,
         if old_service['active']:
             execute('restart', UNIT)
             deadline = time.monotonic() + 25
-            while not ready(uid, old_digest, new_service['pid']):
+            while not _tolerant(ready, uid, old_digest, new_service['pid']):
                 if time.monotonic() >= deadline:
                     raise RuntimeError('rollback could not prove prior backend active under bridge')
                 time.sleep(0.25)
@@ -379,6 +425,8 @@ def install(uid, settings, *, source=SOURCE, root=Path('/'), execute=systemctl,
         release_bridge = True
         raise
     finally:
+        for number, handler in saved_handlers.items():
+            signal.signal(number, handler)
         if release_bridge:
             try:
                 bridge.__exit__(None, None, None)

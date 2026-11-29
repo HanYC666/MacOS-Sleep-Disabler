@@ -2598,7 +2598,7 @@ class AgentTests(unittest.TestCase):
         register('5')
         self.agent.UnregisterPanelRuntime('5', sender=':1.42')
         self.assertFalse(self.agent.state()['panelRuntimeRegistered'])
-        self.assertEqual(self.agent.state()['agentRuntimeVersion'], '0.8.0')
+        self.assertEqual(self.agent.state()['agentRuntimeVersion'], '0.8.1')
         self.assertEqual(self.agent.state()['apiVersion'], 8)
 
     def test_panel_registration_rejects_non_shell_and_stale_owner_replies(self):
