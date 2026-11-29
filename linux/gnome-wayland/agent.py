@@ -68,8 +68,11 @@ DEFINITE_SUSPEND_REJECTIONS = frozenset((
     'org.freedesktop.login1.OperationInProgress',
 ))
 LOG = logging.getLogger("sleep-disabler")
-AGENT_RUNTIME_VERSION = "0.7.1"
-API_VERSION = 7
+AGENT_RUNTIME_VERSION = "0.8.0"
+API_VERSION = 8
+SYSTEM_BACKEND = 'org.sleepdisabler.System'
+SYSTEM_PATH = '/org/sleepdisabler/System'
+SYSTEM_IFACE = 'org.sleepdisabler.System1'
 PANEL_VERSION_RE = re.compile(r"^[1-9][0-9]*(?:\.[0-9]+){0,2}$")
 
 
@@ -283,6 +286,12 @@ class Agent(dbus.service.Object):
         self.session_bus.set_exit_on_disconnect(False)
         self.system_bus = dbus.SystemBus()
         self.system_bus.set_exit_on_disconnect(False)
+        self.system_mode = os.environ.get('SLEEP_DISABLER_SYSTEM_BACKEND') == '1'
+        self.backend_state = {}
+        self.system_registered = False
+        self.system_registration_pending = False
+        self.system_registration_generation = 0
+        self.system_suspend_preparing = False
         self.bus_name = dbus.service.BusName(APP, self.session_bus, do_not_queue=True)
         super().__init__(self.bus_name, PATH)
         self.loop = GLib.MainLoop()
@@ -385,7 +394,22 @@ class Agent(dbus.service.Object):
         self.brightness_path = data_home() / "brightness-recovery.json"
         self.watch_bus_disconnects()
         self.check_startup_connections()
-        self.load_settings()
+        if not self.system_mode:
+            self.load_settings()
+        else:
+            self.system_bus.add_signal_receiver(self.on_backend_state,
+                signal_name='StateChanged', dbus_interface=SYSTEM_IFACE,
+                bus_name=SYSTEM_BACKEND)
+            self.system_bus.add_signal_receiver(self.on_backend_owner_change,
+                signal_name='NameOwnerChanged', dbus_interface='org.freedesktop.DBus',
+                arg0=SYSTEM_BACKEND)
+            self.system_bus.add_signal_receiver(self.on_system_prepare_suspend,
+                signal_name='PrepareSuspend', dbus_interface=SYSTEM_IFACE,
+                bus_name=SYSTEM_BACKEND)
+            self.system_bus.add_signal_receiver(self.on_system_prepare_done,
+                signal_name='SuspendPreparationDone', dbus_interface=SYSTEM_IFACE,
+                bus_name=SYSTEM_BACKEND)
+            self.refresh_backend_state()
         self.system_bus.add_signal_receiver(self.on_properties_changed,
             signal_name="PropertiesChanged", dbus_interface="org.freedesktop.DBus.Properties",
             bus_name=UPOWER)
@@ -448,7 +472,7 @@ class Agent(dbus.service.Object):
                     setattr(self, attr, None)
                     cleanup(attr, lambda operation=operation: GLib.source_remove(operation['source']))
             raise
-        if self.desired:
+        if self.desired and not self.system_mode:
             # Replay saved intent only after signal handlers and startup probes
             # are installed. The public async path verifies both bus owners and
             # fresh power before reporting effective prevention.
@@ -461,6 +485,113 @@ class Agent(dbus.service.Object):
 
     def proxy(self, bus, name, path, interface):
         return dbus.Interface(bus.get_object(name, path, introspect=False), interface)
+
+    def backend(self):
+        return self.proxy(self.system_bus, SYSTEM_BACKEND, SYSTEM_PATH, SYSTEM_IFACE)
+
+    def refresh_backend_state(self):
+        if not self.system_mode or self.shutting_down:
+            return
+        try:
+            self.backend().GetState(timeout=3, reply_handler=self.on_backend_state,
+                error_handler=lambda failure: self.backend_unavailable(failure))
+        except Exception as failure:
+            self.backend_unavailable(failure)
+
+    def backend_unavailable(self, failure):
+        self.backend_state = {}
+        self.last_error = 'System backend unavailable: ' + str(failure)
+        self.publish()
+
+    def on_backend_owner_change(self, _name, _old, _new):
+        self.backend_state = {}
+        self.system_registered = False
+        self.system_registration_pending = False
+        self.system_registration_generation += 1
+        self.system_suspend_preparing = False
+        self.refresh_backend_state()
+
+    def register_system_session(self):
+        if self.system_registered or self.system_registration_pending or self.shutting_down:
+            return
+        self.system_registration_pending = True
+        generation = self.system_registration_generation
+        def registered():
+            if generation != self.system_registration_generation:
+                return
+            self.system_registration_pending = False
+            self.system_registered = True
+        def failed(failure):
+            if generation != self.system_registration_generation:
+                return
+            self.system_registration_pending = False
+            LOG.warning('System session registration failed: %s', failure)
+        try:
+            self.backend().RegisterSession(timeout=3,
+                reply_handler=registered, error_handler=failed)
+        except Exception as failure:
+            failed(failure)
+
+    def on_system_prepare_suspend(self, serial):
+        if self.shutting_down or not self.system_mode or not self.system_registered:
+            return
+        self.system_suspend_preparing = True
+        def acknowledge(released):
+            try:
+                self.backend().AcknowledgeSuspend(dbus.UInt64(serial), dbus.Boolean(released),
+                    timeout=3, reply_handler=lambda: None,
+                    error_handler=lambda failure: LOG.warning('Suspend ACK failed: %s', failure))
+            except Exception as failure:
+                LOG.warning('Suspend ACK failed: %s', failure)
+        if (not self.enabled and self.session_cookie_state == 'absent' and
+                self.session_cookie is None and self.prevention_acquisition is None and
+                self.prevention_release is None):
+            acknowledge(True)
+        else:
+            self.release_async(acknowledge)
+
+    def on_system_prepare_done(self, dispatched):
+        self.system_suspend_preparing = False
+        if not dispatched and self.desired and not self.enabled and not self.shutting_down:
+            self.refresh_backend_state()
+
+    def on_backend_state(self, state):
+        if not self.system_mode or self.shutting_down:
+            return
+        try:
+            values = dict(state)
+            desired = bool(values['desired'])
+            self.backend_state = values
+            self.register_system_session()
+            self.desired = desired
+            self.lid_mode = bool(values['lidMode'])
+            self.failsafe = bool(values['failsafe'])
+            self.threshold = int(values['threshold'])
+            self.lid_dimming = bool(values['lidDimming'])
+            self.lock_on_lid_close = bool(values['lockOnLidClose'])
+            self.last_timer_minutes = int(values['timerDefaultMinutes'])
+            self.last_timer_require_lid = bool(values['timerDefaultRequireLid'])
+            self.last_timer_require_prevention = bool(values['timerDefaultRequirePrevention'])
+            if desired and not self.system_suspend_preparing and not self.enabled and self.prevention_acquisition is None and \
+                    self.session_cookie_state == 'absent':
+                self.acquire_async(lambda failure: LOG.warning('GNOME inhibitor unavailable: %s',
+                    failure) if failure else None)
+            elif not desired and self.enabled and self.prevention_release is None:
+                self.release_async(lambda _released: None)
+            self.publish()
+        except Exception as failure:
+            self.backend_unavailable(failure)
+
+    def backend_call(self, method, arguments, reply, error):
+        try:
+            getattr(self.backend(), method)(*arguments, timeout=5,
+                reply_handler=lambda: (self.refresh_backend_state(), reply() if reply else None),
+                error_handler=error or (lambda failure: LOG.warning('%s failed: %s', method, failure)))
+        except Exception as failure:
+            if error:
+                error(failure)
+            else:
+                raise
 
     def property(self, bus, name, path, interface, key):
         return self.proxy(bus, name, path, "org.freedesktop.DBus.Properties").Get(
@@ -530,6 +661,8 @@ class Agent(dbus.service.Object):
         self.last_timer_require_prevention = values["timer_require_prevention"]
 
     def load_settings(self):
+        if getattr(self, 'system_mode', False):
+            return
         try:
             self.apply_settings(json.loads(self.settings_path.read_text()))
         except FileNotFoundError:
@@ -547,6 +680,16 @@ class Agent(dbus.service.Object):
                   "timer_require_prevention": self.last_timer_require_prevention}
 
     def persist_settings(self, **changes):
+        if getattr(self, 'system_mode', False):
+            if len(changes) != 1:
+                raise ValueError('system mode preference writes must be singular')
+            key, value = next(iter(changes.items()))
+            if key not in ('lid_dimming', 'lock_on_lid_close'):
+                raise ValueError('system settings must use the backend control methods')
+            self.proxy(self.system_bus, SYSTEM_BACKEND, SYSTEM_PATH,
+                       SYSTEM_IFACE).SetPreference(key, dbus.Boolean(value), timeout=2)
+            setattr(self, key, value)
+            return
         values = self.settings()
         values.update(changes)
         try:
@@ -2217,6 +2360,14 @@ class Agent(dbus.service.Object):
                 timeout = remaining()
                 if timeout <= 0:
                     raise TimeoutError('Prevention acquisition exceeded its deadline')
+                if getattr(self, 'system_mode', False):
+                    gnome = self.proxy(self.session_bus, operation['session_owner'],
+                                       SESSION_PATH, SESSION)
+                    operation['gnome_dispatched'] = True
+                    gnome.Inhibit(APP, dbus.UInt32(0), 'Keep this session active',
+                                  dbus.UInt32(12), timeout=timeout,
+                                  reply_handler=cookie_received, error_handler=fail)
+                    return
                 self.proxy(self.system_bus, operation['login_owner'], LOGIN_PATH,
                            'org.freedesktop.login1.Manager').Inhibit(
                     'sleep', 'Sleep Disabler', 'Keep this session awake', 'block',
@@ -2374,6 +2525,8 @@ class Agent(dbus.service.Object):
             self.last_error = message
 
     def retry_lid_lock(self):
+        if getattr(self, 'system_mode', False):
+            return
         if (self.shutting_down or not (self.enabled and self.lid_mode) or
                 self.lid_fd is not None or self.lid_acquisition is not None):
             return
@@ -2888,6 +3041,10 @@ class Agent(dbus.service.Object):
             evaluation['finish']('unavailable')
 
     def check_failsafe(self, callback=None):
+        if getattr(self, 'system_mode', False):
+            if callback:
+                callback('clear')
+            return
         if self.failsafe_condition_cleared():
             self.failsafe_triggered = False
         if not self.failsafe_condition_met():
@@ -3773,6 +3930,8 @@ class Agent(dbus.service.Object):
     def tick(self):
         if self.shutting_down:
             return False
+        if getattr(self, 'system_mode', False):
+            return True
         now = boottime()
         self.reconcile_sleep_state('tick')
         if self.deadline is not None:
@@ -3803,6 +3962,13 @@ class Agent(dbus.service.Object):
     def reconcile(self):
         if self.shutting_down:
             return False
+        if getattr(self, 'system_mode', False):
+            self.refresh_backend_state()
+            self.refresh_system_guard()
+            self.refresh_brightness_capability('periodic')
+            self.reconcile_brightness_async('periodic')
+            self.retry_session_release()
+            return True
         self.refresh_system_guard()
         if self.enabled and self.key_guard is not None:
             missing = self.key_guard.journal_missing()
@@ -4008,6 +4174,19 @@ class Agent(dbus.service.Object):
             "suspendRequestOutcome": dbus.String(self.suspend_request_outcome),
             "error": dbus.String(self.last_error),
         }
+        if getattr(self, 'system_mode', False):
+            remote = self.backend_state
+            for key in ('desired', 'enabled', 'lidMode', 'lidInhibitor', 'failsafe', 'threshold',
+                        'lidDimming', 'lockOnLidClose', 'timerRemaining', 'timerPhase',
+                        'timerOutcome', 'timerDefaultMinutes', 'timerDefaultRequireLid',
+                        'timerDefaultRequirePrevention', 'onBattery', 'lidClosed',
+                        'batteryPercent', 'batteryDischargeState'):
+                if key in remote:
+                    values[key] = remote[key]
+            values['systemBackendState'] = dbus.String('ready' if remote.get('ready') else 'unavailable')
+            values['systemBackendError'] = dbus.String(str(remote.get('error', self.last_error)))
+            values['lidLockAcquired'] = dbus.Boolean(bool(remote.get('lidInhibitor', False)))
+            values['lidRequested'] = dbus.Boolean(bool(remote.get('lidMode', False)))
         return dbus.Dictionary(values, signature="sv")
 
     def publish(self):
@@ -4124,6 +4303,9 @@ class Agent(dbus.service.Object):
     @dbus.service.method(IFACE, in_signature="b", out_signature="",
                          async_callbacks=('reply', 'error'))
     def SetPrevention(self, enabled, reply=None, error=None):
+        if getattr(self, 'system_mode', False):
+            self.backend_call('SetPrevention', (dbus.Boolean(enabled),), reply, error)
+            return
         admitted = time.monotonic()
         admission_deadline = admitted + PUBLIC_MUTATION_TIMEOUT
         if self.shutting_down:
@@ -4517,6 +4699,9 @@ class Agent(dbus.service.Object):
     @dbus.service.method(IFACE, in_signature="b", out_signature="",
                          async_callbacks=('reply', 'error'))
     def SetLidMode(self, enabled, reply=None, error=None):
+        if getattr(self, 'system_mode', False):
+            self.backend_call('SetLidMode', (dbus.Boolean(enabled),), reply, error)
+            return
         admission_deadline = time.monotonic() + PUBLIC_MUTATION_TIMEOUT
         if self.shutting_down:
             raise dbus.DBusException('Agent is shutting down', name=IFACE + '.Unavailable')
@@ -4878,6 +5063,9 @@ class Agent(dbus.service.Object):
     @dbus.service.method(IFACE, in_signature="bu", out_signature="",
                          async_callbacks=('reply', 'error'))
     def SetFailsafe(self, enabled, threshold, reply=None, error=None):
+        if getattr(self, 'system_mode', False):
+            self.backend_call('SetFailsafe', (dbus.Boolean(enabled), dbus.UInt32(threshold)), reply, error)
+            return
         deadline = time.monotonic() + PUBLIC_MUTATION_TIMEOUT
         if self.shutting_down:
             raise dbus.DBusException('Agent is shutting down', name=IFACE + '.Unavailable')
@@ -4925,6 +5113,10 @@ class Agent(dbus.service.Object):
     @dbus.service.method(IFACE, in_signature="tbb", out_signature="",
                          async_callbacks=('reply', 'error'))
     def StartTimer(self, seconds, require_lid, require_prevention, reply=None, error=None):
+        if getattr(self, 'system_mode', False):
+            self.backend_call('StartTimer', (dbus.UInt64(seconds), dbus.Boolean(require_lid),
+                dbus.Boolean(require_prevention)), reply, error)
+            return
         admission_deadline = time.monotonic() + PUBLIC_MUTATION_TIMEOUT
         if self.shutting_down:
             raise dbus.DBusException('Agent is shutting down', name=IFACE + '.Unavailable')
@@ -5025,6 +5217,9 @@ class Agent(dbus.service.Object):
     @dbus.service.method(IFACE, in_signature="", out_signature="",
                          async_callbacks=('reply', 'error'))
     def CancelTimer(self, reply=None, error=None):
+        if getattr(self, 'system_mode', False):
+            self.backend_call('CancelTimer', (), reply, error)
+            return
         deadline = time.monotonic() + PUBLIC_MUTATION_TIMEOUT
         if self.timer_start is not None:
             self.finish_timer_start(self.timer_start, dbus.DBusException(

@@ -77,6 +77,7 @@ function makePanel() {
     panel._generation = 0;
     panel._owner = '';
     panel._stateSerial = 0;
+    panel._actionSerial = 0;
     panel._stateAttempts = 0;
     panel._stateRetry = 0;
     panel._runtimeRegistrationStarted = false;
@@ -126,7 +127,7 @@ assert.equal(panel._prevention.sensitive, false);
 assert.equal(panel._status.label.text, 'Connecting…');
 assert.equal(calls.length, 2, 'connecting requests state and registers the runtime');
 assert.equal(calls[1][3], 'RegisterPanelRuntime');
-assert.equal(calls[1][4].deep_unpack()[0], '8');
+assert.equal(calls[1][4].deep_unpack()[0], '9');
 
 // A current-generation StateChanged may establish connection before GetState.
 const stateSubscription = subscriptions.find(entry => entry.signal === 'StateChanged');
@@ -376,13 +377,14 @@ for (let attempt = 0; attempt < 2; attempt++) {
 }
 assert.equal(synchronousStateCalls, 3);
 assert.equal(synchronous._connectionState, 'disconnected');
-assert.equal(sources.size, 0);
+assert.equal(synchronous._stateRetry, 0);
 synchronous._setConnectionState('connected');
 synchronous._render({desired: true, enabled: false});
 assert.doesNotThrow(() => synchronous._call('SetPrevention', new Variant('(b)', [false])));
 assert.equal(synchronous._prevention.toggle, true);
 assert.match(synchronous._status.label.text, /synchronous connection failure/);
 synchronous.disable();
+assert.equal(sources.size, 0);
 
 // A newer request supersedes an older same-owner reply without any signal.
 const overlapping = makePanel();

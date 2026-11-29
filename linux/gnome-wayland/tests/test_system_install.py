@@ -1,0 +1,195 @@
+"""Isolated root installer transaction checks; no systemctl or system bus."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+import sys
+import types
+
+import system_install as installer
+
+
+class FakeService:
+    def __init__(self):
+        self.active = False
+        self.enabled = False
+        self.pid = 0
+        self.next_pid = 100
+        self.bridge = False
+        self.calls = []
+
+    def snapshot(self):
+        return {'active': self.active, 'enabled': self.enabled,
+                'pid': self.pid, 'reload': False}
+
+    def execute(self, *args):
+        self.calls.append(args)
+        if args[0] in ('restart', 'start', 'stop'):
+            assert self.bridge, 'service transition lost installer bridge'
+        if args[0] == 'enable':
+            self.enabled = True
+        elif args[0] == 'disable':
+            self.enabled = False
+        elif args[0] in ('restart', 'start'):
+            self.active = True
+            self.next_pid += 1
+            self.pid = self.next_pid
+        elif args[0] == 'stop':
+            self.active = False
+            self.pid = 0
+
+    def bridge_factory(self):
+        service = self
+        class Context:
+            def __enter__(self):
+                service.bridge = True
+            def __exit__(self, *_args):
+                service.bridge = False
+        return Context()
+
+
+class SystemInstallTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.service = FakeService()
+        self.uid = 1001
+        self.settings = dict(installer.validate({}), prevention_enabled=True)
+        self.digests = []
+
+    def ready(self, uid, digest, previous_pid):
+        self.assertTrue(self.service.bridge)
+        self.assertEqual(uid, self.uid)
+        self.assertNotEqual(previous_pid, self.service.pid)
+        self.assertTrue(self.service.active)
+        self.digests.append(digest)
+        program = self.root / 'usr/local/libexec/sleep-disabler'
+        self.assertEqual(digest, installer.build_digest(program))
+        return True
+
+    def install(self, source=installer.SOURCE, ready=None):
+        return installer.install(self.uid, self.settings, source=source, root=self.root,
+            execute=self.service.execute, bus_reload=lambda: None,
+            ready=ready or self.ready, snapshot=self.service.snapshot,
+            bridge_factory=self.service.bridge_factory)
+
+    def test_first_install_restarts_under_bridge_and_commits_safe_state(self):
+        self.install()
+        self.assertFalse(self.service.bridge)
+        self.assertTrue(self.service.active and self.service.enabled)
+        self.assertIn(('restart', installer.UNIT), self.service.calls)
+        state = json.loads((self.root / 'var/lib/sleep-disabler/state.json').read_text())
+        self.assertEqual(state['owner_uid'], self.uid)
+        self.assertTrue(state['settings']['prevention_enabled'])
+        self.assertEqual(len(self.digests), 1)
+
+    def test_upgrade_failure_restores_active_enabled_backend_under_bridge(self):
+        self.install()
+        program = self.root / 'usr/local/libexec/sleep-disabler/system_backend.py'
+        original = program.read_bytes()
+        first_pid = self.service.pid
+        source = self.root / 'new-source'
+        source.mkdir()
+        for name in ('backend_state.py', 'system_backend.py', 'sleep_guard.py',
+                     'sleep-disabler-system.service'):
+            (source / name).write_bytes((installer.SOURCE / name).read_bytes())
+        (source / 'system_backend.py').write_bytes(original + b'\n# next build\n')
+        calls = []
+        def fail_new(uid, digest, previous_pid):
+            calls.append((digest, previous_pid, self.service.pid))
+            if len(calls) == 1:
+                raise RuntimeError('new backend readiness failed')
+            return self.ready(uid, digest, previous_pid)
+        with self.assertRaisesRegex(RuntimeError, 'new backend readiness failed'):
+            self.install(source, fail_new)
+        self.assertTrue(self.service.active and self.service.enabled)
+        self.assertNotEqual(self.service.pid, first_pid)
+        self.assertEqual(program.read_bytes(), original)
+        self.assertEqual(calls[0][1], first_pid)
+        self.assertEqual(calls[1][1], calls[0][2])
+        self.assertEqual(self.digests[-1], installer.build_digest(program.parent))
+        self.assertFalse(self.service.bridge)
+
+    def test_first_install_failure_restores_inactive_disabled_service(self):
+        with self.assertRaisesRegex(RuntimeError, 'readiness failed'):
+            self.install(ready=lambda *_args: (_ for _ in ()).throw(
+                RuntimeError('readiness failed')))
+        self.assertFalse(self.service.active or self.service.enabled or self.service.bridge)
+        self.assertFalse((self.root / 'var/lib/sleep-disabler/state.json').exists())
+        self.assertIn(('stop', installer.UNIT), self.service.calls)
+
+    def test_failed_rollback_keeps_independent_bridge_and_recovery_receipt(self):
+        self.install()
+        original_execute = self.service.execute
+        restart_count = 0
+        def execute(*args):
+            nonlocal restart_count
+            if args[0] == 'restart':
+                restart_count += 1
+                if restart_count == 2:
+                    raise RuntimeError('prior backend cannot restart')
+            original_execute(*args)
+        with self.assertRaisesRegex(RuntimeError, 'prior backend cannot restart'):
+            installer.install(self.uid, self.settings, root=self.root, execute=execute,
+                bus_reload=lambda: None, ready=lambda *_args: (_ for _ in ()).throw(
+                    RuntimeError('new backend failed')), snapshot=self.service.snapshot,
+                bridge_factory=self.service.bridge_factory)
+        self.assertTrue(self.service.bridge)
+        receipts = list((self.root / 'var/lib/sleep-disabler/install-history').glob(
+            '*/transaction.json'))
+        self.assertIn('recovery-required',
+            [json.loads(receipt.read_text())['status'] for receipt in receipts])
+
+    def test_bridge_launches_separate_notify_service_before_replacement(self):
+        with mock.patch.object(installer.subprocess, 'run') as process, \
+                mock.patch.object(installer, 'run') as launch, \
+                mock.patch.object(installer, 'bridge_ready', return_value=True), \
+                mock.patch.object(installer, 'systemctl') as control:
+            process.return_value.returncode = 3
+            bridge = installer.Bridge().__enter__()
+            launch.assert_called_once()
+            self.assertIn('--property=Type=notify', launch.call_args.args)
+            self.assertEqual(launch.call_args.args[-1], 'hold-bridge')
+            bridge.__exit__(None, None, None)
+            control.assert_called_once_with('stop', installer.BRIDGE_UNIT)
+
+    def test_backend_readiness_requires_exact_root_inhibitor_identity(self):
+        pid = 321
+        rows = []
+        names = types.SimpleNamespace(GetNameOwner=lambda *_a, **_k: ':1.4',
+            GetConnectionUnixUser=lambda *_a, **_k: 0,
+            GetConnectionUnixProcessID=lambda *_a, **_k: pid)
+        state = {'backendVersion': 1, 'ownerUID': self.uid, 'buildDigest': 'a' * 64,
+                 'ready': True, 'desired': True, 'enabled': True,
+                 'lidMode': True, 'lidInhibitor': True}
+        backend = types.SimpleNamespace(GetState=lambda **_kw: state)
+        login = types.SimpleNamespace(ListInhibitors=lambda **_kw: rows)
+        bus = types.SimpleNamespace(get_object=lambda *_a, **_k: object(), close=lambda: None)
+        fake = types.ModuleType('dbus')
+        fake.SystemBus = lambda **_kw: bus
+        fake.Interface = lambda _obj, interface: {
+            'org.freedesktop.DBus': names, 'org.sleepdisabler.System1': backend,
+            'org.freedesktop.login1.Manager': login}[interface]
+        service = {'active': True, 'enabled': True, 'pid': pid, 'reload': False}
+        with mock.patch.dict(sys.modules, {'dbus': fake}), \
+                mock.patch.object(installer, 'service_snapshot', return_value=service):
+            self.assertFalse(installer.backend_ready(self.uid, 'a' * 64))
+            rows.extend([('sleep', 'Sleep Disabler system', 'Persistent sleep prevention',
+                          'block', 0, pid),
+                         ('handle-lid-switch', 'Sleep Disabler system',
+                          'Persistent lid prevention', 'block', 0, pid)])
+            self.assertTrue(installer.backend_ready(self.uid, 'a' * 64))
+            rows[0] = ('sleep', 'Sleep Disabler system', 'Persistent sleep prevention',
+                       'block', 0, pid + 1)
+            self.assertFalse(installer.backend_ready(self.uid, 'a' * 64))
+
+    def test_root_entry_does_not_import_checkout_helper(self):
+        source = (installer.SOURCE / 'system_install.py').read_text()
+        self.assertNotIn('from system_guard_install import', source)
+        self.assertIn('unsafe root-owned installer stage', source)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -39,6 +39,46 @@ class InstallerTests(unittest.TestCase):
 def main():'''))
         self.real_python = sys.executable
         self._write_stub('sleep', '#!/bin/sh\nexit 0\n')
+        self._write_stub('sudo', f'''#!{self.real_python}
+"""Fail-closed sudo replacement: never invokes a privileged command."""
+import json, os, pathlib, shutil, sys, tempfile
+home = pathlib.Path(os.environ['HOME'])
+args = sys.argv[1:]
+with (home / '.fake-sudo-commands').open('a') as stream:
+    stream.write(' '.join(args) + '\\n')
+if args == ['-v']:
+    sys.exit(0)
+if args == ['/usr/bin/install', '-d', '-m', '0700', '/var/lib/sleep-disabler']:
+    sys.exit(0)
+if args == ['/usr/bin/systemctl', 'is-active', '--quiet', 'sleep-disabler-install-bridge.service']:
+    sys.exit(3)
+if args == ['/usr/bin/mktemp', '-d', '/var/lib/sleep-disabler/.stage.XXXXXXXX']:
+    print(tempfile.mkdtemp(prefix='.stage.', dir=home))
+    sys.exit(0)
+if len(args) == 6 and args[:3] == ['/usr/bin/install', '-m', '0644'] and args[3] == '--':
+    source, dest = pathlib.Path(args[4]), pathlib.Path(args[5])
+    if dest.parent.parent == home and dest.parent.name.startswith('.stage.') and source.parent.resolve() == (home.parent / 'source').resolve():
+        shutil.copyfile(source, dest)
+        sys.exit(0)
+if len(args) == 4 and args[:2] == ['/usr/bin/python3', '-I'] and args[3] in ('prepare', 'finalize'):
+    stage = pathlib.Path(args[2]).parent
+    if stage.parent == home and stage.name.startswith('.stage.') and pathlib.Path(args[2]).name == 'system_install.py':
+        json.load(sys.stdin)
+        sys.exit(0)
+if len(args) == 7 and args[0] == '/usr/bin/find' and args[2:] == ['-maxdepth', '1', '-type', 'f', '-delete']:
+    stage = pathlib.Path(args[1])
+    if stage.parent == home and stage.name.startswith('.stage.'):
+        for item in stage.iterdir():
+            if item.is_file(): item.unlink()
+        sys.exit(0)
+if len(args) == 2 and args[0] == '/usr/bin/rmdir':
+    stage = pathlib.Path(args[1])
+    if stage.parent == home and stage.name.startswith('.stage.'):
+        stage.rmdir()
+        sys.exit(0)
+print('fake sudo rejected command: ' + repr(args), file=sys.stderr)
+sys.exit(77)
+''')
         self._write_stub('systemd-analyze', '#!/bin/sh\nexit "${FAIL_UNIT_VERIFY:-0}"\n')
         self._write_stub('systemctl', f'''#!{self.real_python}
 import json, os, sys
@@ -90,20 +130,20 @@ for node in ast.parse(program.read_text()).body:
             if isinstance(target, ast.Name) and target.id in ('AGENT_RUNTIME_VERSION', 'API_VERSION'):
                 constants[target.id] = ast.literal_eval(node.value)
 version = constants['AGENT_RUNTIME_VERSION']
-if version == '0.7.1':
+if version == '0.8.0':
     counter = home / '.core-api-count'
     count = int(counter.read_text()) + 1 if counter.exists() else 1
     counter.write_text(str(count))
     if os.environ.get('CORE_API_FAIL') == '1' or count <= int(os.environ.get('CORE_API_DELAY', '0')): sys.exit(1)
     if os.environ.get('STALE_AGENT') == '1': version = '0.4.0'
 api = constants['API_VERSION']
-if version == '0.7.1' and os.environ.get('BAD_API') == '1': api = 999
+if version == '0.8.0' and os.environ.get('BAD_API') == '1': api = 999
 panel = '1' if os.environ.get('PREV_ACTIVE') == '1' else ''
 target = Path(os.environ['XDG_DATA_HOME']) / 'gnome-shell/extensions/sleep-disabler@local'
 if (home / '.gnome-test-enabled').exists():
-    panel = '8' if (target / 'extension.js').exists() else '1'
-    if panel == '8' and 'PANEL_RUNTIME' in os.environ: panel = os.environ['PANEL_RUNTIME']
-    if panel == '8':
+    panel = '9' if (target / 'extension.js').exists() else '1'
+    if panel == '9' and 'PANEL_RUNTIME' in os.environ: panel = os.environ['PANEL_RUNTIME']
+    if panel == '9':
         counter = home / '.panel-api-count'
         count = int(counter.read_text()) + 1 if counter.exists() else 1
         counter.write_text(str(count))
@@ -228,9 +268,12 @@ exec /bin/mv "$@"
             'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/nonexistent-sleep-disabler-test-bus',
         })
         env.update({key: str(value) for key, value in changes.items()})
+        if shutil.which('sudo', path=env['PATH']) != str(self.stubs / 'sudo'):
+            raise AssertionError('installer test PATH could resolve host sudo')
         return subprocess.run(
             ['sh', str(self.source / 'install.sh')],
-            env=env, text=True, capture_output=True, check=False)
+            env=env, stdin=subprocess.DEVNULL, text=True, capture_output=True,
+            check=False, timeout=90)
 
     def assert_agent_preserved(self):
         self.assertTrue((self.home / '.local/lib/sleep-disabler-gnome/agent.py').is_file())

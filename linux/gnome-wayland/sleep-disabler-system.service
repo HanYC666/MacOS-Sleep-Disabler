@@ -1,0 +1,23 @@
+[Unit]
+Description=Sleep Disabler early system backend
+Requires=dbus.service systemd-logind.service
+After=dbus.service systemd-logind.service
+Wants=upower.service
+Before=display-manager.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/sleep-disabler/system_backend.py
+Restart=on-failure
+RestartSec=2
+TimeoutStartSec=30
+User=root
+Group=root
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/sleep-disabler
+
+[Install]
+WantedBy=multi-user.target
