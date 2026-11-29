@@ -442,6 +442,60 @@ exec /bin/mv "$@"
         self.assertIn('injected panel switch failure', failed.stderr)
         self.assertEqual(agent.read_bytes(), original_agent)
         self.assertEqual((self.target / 'extension.js').read_bytes(), original_panel)
+        record_dir = self.home / '.local/lib'
+        self.assertFalse((record_dir / '.sleep-disabler-core-transaction.json').exists())
+        self.assertEqual(len(list(record_dir.glob('.sleep-disabler-core-transaction.json.rolled-back.*'))), 1)
+
+    def test_headless_sigterm_during_switch_restores_and_archives_verified_rollback(self):
+        args = {'arguments': ('--headless',), 'DBUS_SESSION_BUS_ADDRESS': '',
+                'XDG_CURRENT_DESKTOP': '', 'XDG_SESSION_TYPE': 'tty'}
+        first = self.run_installer(**args)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        original_agent = (self.home / '.local/lib/sleep-disabler-gnome/agent.py').read_bytes()
+        original_panel = (self.target / 'extension.js').read_bytes()
+        helper = self.source / 'core_install.py'
+        source = helper.read_text()
+        before, separator, after = source.rpartition('            self.acknowledge_commit(version, api)')
+        self.assertTrue(separator)
+        before = before.replace('                staged.rename(target)\n',
+                                '                if target == panel: signal.raise_signal(signal.SIGTERM)\n'
+                                '                staged.rename(target)\n')
+        helper.write_text(before + separator + after)
+        failed = self.run_installer(**args)
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn('installation interrupted by signal', failed.stderr)
+        self.assertEqual((self.home / '.local/lib/sleep-disabler-gnome/agent.py').read_bytes(), original_agent)
+        self.assertEqual((self.target / 'extension.js').read_bytes(), original_panel)
+        record_dir = self.home / '.local/lib'
+        self.assertFalse((record_dir / '.sleep-disabler-core-transaction.json').exists())
+        self.assertEqual(len(list(record_dir.glob('.sleep-disabler-core-transaction.json.rolled-back.*'))), 1)
+
+    def test_headless_partial_rollback_retains_recovery_record(self):
+        args = {'arguments': ('--headless',), 'DBUS_SESSION_BUS_ADDRESS': '',
+                'XDG_CURRENT_DESKTOP': '', 'XDG_SESSION_TYPE': 'tty'}
+        first = self.run_installer(**args)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        helper = self.source / 'core_install.py'
+        source = helper.read_text()
+        before, separator, after = source.rpartition('            self.acknowledge_commit(version, api)')
+        self.assertTrue(separator)
+        before = before.replace('                staged.rename(target)\n',
+                                "                if target == panel: raise OSError('injected switch failure')\n"
+                                '                staged.rename(target)\n')
+        after = after.replace('                    if backup and backup.exists():\n                        backup.rename(target)\n',
+                              "                    if backup and backup.exists():\n"
+                              "                        if target == panel: raise OSError('injected restore failure')\n"
+                              '                        backup.rename(target)\n')
+        helper.write_text(before + separator + after)
+        failed = self.run_installer(**args)
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn('Offline rollback unproven; transaction record retained', failed.stderr)
+        record_dir = self.home / '.local/lib'
+        self.assertTrue((record_dir / '.sleep-disabler-core-transaction.json').exists())
+        self.assertFalse(list(record_dir.glob('.sleep-disabler-core-transaction.json.rolled-back.*')))
+        retry = self.run_installer(**args)
+        self.assertEqual(retry.returncode, 1)
+        self.assertIn('unfinished core transaction', retry.stderr)
 
     def assert_agent_preserved(self):
         self.assertTrue((self.home / '.local/lib/sleep-disabler-gnome/agent.py').is_file())

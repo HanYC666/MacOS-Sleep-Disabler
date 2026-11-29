@@ -1033,7 +1033,14 @@ class CoreTransaction:
             raise ValueError('offline installation targets changed during staging')
         if self.unit.exists() and previous_state_home(self.unit, None, False) != old_state_home:
             raise ValueError('previous state home changed during offline staging')
+        prior_targets = {target: (target.lstat() if target.exists() or target.is_symlink() else None)
+                         for target in self.staged}
         self.record_intent(False, False, None, None)
+        previous_handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+        def interrupted(signum, _frame):
+            raise RuntimeError('installation interrupted by signal ' + str(signum))
+        for sig in previous_handlers:
+            signal.signal(sig, interrupted)
         try:
             for target, staged in self.staged.items():
                 if target.exists() or target.is_symlink():
@@ -1042,8 +1049,13 @@ class CoreTransaction:
                     target.rename(backup)
                 self.switched.add(target)
                 staged.rename(target)
+            for sig in previous_handlers:
+                signal.signal(sig, signal.SIG_IGN)
             self.acknowledge_commit(version, api)
         except BaseException as error:
+            for sig in previous_handlers:
+                signal.signal(sig, signal.SIG_IGN)
+            restored = True
             for target in reversed(tuple(self.staged)):
                 if target not in self.switched and target not in self.backups:
                     continue
@@ -1054,9 +1066,33 @@ class CoreTransaction:
                     if backup and backup.exists():
                         backup.rename(target)
                 except OSError:
+                    restored = False
                     print('Offline rollback could not restore ' + str(target), file=sys.stderr)
+            for target, prior in prior_targets.items():
+                try:
+                    current = target.lstat() if target.exists() or target.is_symlink() else None
+                    matches = (prior is None and current is None or
+                               prior is not None and current is not None and
+                               (prior.st_dev, prior.st_ino, prior.st_mode) ==
+                               (current.st_dev, current.st_ino, current.st_mode))
+                except OSError:
+                    matches = False
+                if not matches:
+                    restored = False
+                    print('Offline rollback could not verify ' + str(target), file=sys.stderr)
+            if restored:
+                try:
+                    self.archive_record('rolled-back')
+                except OSError as archive_error:
+                    print('Rollback succeeded; record retained: ' + str(archive_error), file=sys.stderr)
+            else:
+                print('Offline rollback unproven; transaction record retained at ' +
+                      str(self.record), file=sys.stderr)
             print('Offline core installation failed: ' + str(error), file=sys.stderr)
             return 1
+        finally:
+            for sig, handler in previous_handlers.items():
+                signal.signal(sig, handler)
         self.archive_record('committed')
         print('User service enabled offline; panel activation is queued for the next GNOME Wayland login.')
         return 0
