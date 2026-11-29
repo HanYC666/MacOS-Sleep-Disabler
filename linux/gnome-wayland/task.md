@@ -19,7 +19,7 @@ Architecture decision: use a root-owned system-bus backend with installer-record
 
 - [x] T107: Reject root/sudo installer entry before mutations, prevent staged bytecode, clean known staging payloads safely, and verify nested-sudo/import/cleanup regressions after merge without live privilege. Depends: T106. Evidence: evidence/T107/2026-11-29-bytecode-followup.md
 
-- [~] T108: Preserve installer controlling-terminal access for interactive sudo while retaining lock ownership and safe signal cleanup; accept a real PTY fake-sudo prompt regression plus interruption and noninteractive tests without host sudo. Depends: T107. Evidence: evidence/T108/
+- [x] T108: Preserve controlling-terminal access for sudo and lock ownership, with real PTY prompts, interruption cleanup, noninteractive failure and uncertain bridge-status regressions verified after merge without host sudo. Depends: T107. Evidence: evidence/T108/2026-11-29-local-pty.md
 
 ## Configurable lock behavior (2026-10-24)
 
