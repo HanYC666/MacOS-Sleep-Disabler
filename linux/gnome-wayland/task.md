@@ -17,7 +17,7 @@ Architecture decision: use a root-owned system-bus backend with installer-record
 
 - [x] T106: Active same-user GNOME Wayland SSH installation uses verified session bus and XDG paths through live upgrade safeguards; isolated discovery, ambiguity, path and prevention-preservation regressions pass after merge. Depends: T105. Evidence: evidence/T106/2026-11-29-active-session-ssh-local.md
 
-- [~] T107: Reject root/sudo installer entry before mutations with the correct unprivileged command, clean owned staging payloads safely, and verify nested-sudo and failure-cleanup regressions without live privilege. Depends: T106. Evidence: evidence/T107/
+- [x] T107: Reject root/sudo installer entry before mutations, prevent staged bytecode, clean known staging payloads safely, and verify nested-sudo/import/cleanup regressions after merge without live privilege. Depends: T106. Evidence: evidence/T107/2026-11-29-bytecode-followup.md
 
 ## Configurable lock behavior (2026-10-24)
 
