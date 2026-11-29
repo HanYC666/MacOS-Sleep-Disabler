@@ -7,7 +7,8 @@ import math
 import os
 import socket
 import sys
-import threading
+import signal
+import subprocess
 import time
 
 import dbus
@@ -26,6 +27,8 @@ LOGIN_PATH = '/org/freedesktop/login1'
 UPOWER = 'org.freedesktop.UPower'
 UPOWER_PATH = '/org/freedesktop/UPower'
 VERSION = 1
+POLL_SECONDS = 10
+GAP_UNIT = 'sleep-disabler-gap.service'
 LOG = logging.getLogger('sleep-disabler-system')
 
 
@@ -54,49 +57,144 @@ def notify_ready():
         sock.sendall(b'READY=1')
 
 
-def read_power():
-    """Return one complete UPower snapshot; unknown data never authorizes sleep."""
-    bus = dbus.SystemBus(private=True)
-    try:
-        names = dbus.Interface(bus.get_object('org.freedesktop.DBus',
-                               '/org/freedesktop/DBus'), 'org.freedesktop.DBus')
-        owner = str(names.GetNameOwner(UPOWER, timeout=2))
-        def props(path):
-            return dbus.Interface(bus.get_object(owner, path, introspect=False),
-                                  'org.freedesktop.DBus.Properties')
-        root = props(UPOWER_PATH)
-        on_battery = root.Get(UPOWER, 'OnBattery', timeout=2)
-        lid_present = root.Get(UPOWER, 'LidIsPresent', timeout=2)
+def read_power(bus, done):
+    """Read one complete UPower snapshot with async calls on the main-loop bus.
+
+    done(result, failure) is called exactly once from the GLib main loop. No thread or
+    extra connection is used; unknown data never authorizes sleep.
+    """
+    state = {'finished': False, 'timer': 0}
+
+    def finish(result=None, failure=None):
+        if state['finished']:
+            return
+        state['finished'] = True
+        if state['timer']:
+            GLib.source_remove(state['timer'])
+        done(result, failure)
+
+    def fail(exc):
+        finish(failure=str(exc) or exc.__class__.__name__)
+
+    def safe(handler):
+        def wrapped(*args):
+            if state['finished']:
+                return
+            try:
+                handler(*args)
+            except Exception as exc:
+                fail(exc)
+        return wrapped
+
+    def timed_out():
+        state['timer'] = 0
+        fail('UPower snapshot timed out')
+        return False
+
+    state['timer'] = GLib.timeout_add_seconds(8, timed_out)
+    names = dbus.Interface(bus.get_object('org.freedesktop.DBus', '/org/freedesktop/DBus'),
+                           'org.freedesktop.DBus')
+
+    def props(owner, path):
+        return dbus.Interface(bus.get_object(owner, path, introspect=False),
+                              'org.freedesktop.DBus.Properties')
+
+    def got_owner(owner):
+        owner = str(owner)
+        props(owner, UPOWER_PATH).GetAll(UPOWER, timeout=2,
+            reply_handler=safe(lambda values: got_root(owner, values)), error_handler=fail)
+
+    def got_root(owner, values):
+        on_battery = values['OnBattery']
+        lid_present = values['LidIsPresent']
         if type(on_battery) not in (bool, dbus.Boolean) or type(lid_present) not in (bool, dbus.Boolean):
             raise ValueError('malformed UPower flags')
-        lid = root.Get(UPOWER, 'LidIsClosed', timeout=2) if lid_present else None
+        lid = values['LidIsClosed'] if lid_present else None
         if lid is not None and type(lid) not in (bool, dbus.Boolean):
             raise ValueError('malformed UPower lid state')
-        paths = dbus.Interface(bus.get_object(owner, UPOWER_PATH, introspect=False),
-                               UPOWER).EnumerateDevices(timeout=2)
+        dbus.Interface(bus.get_object(owner, UPOWER_PATH, introspect=False), UPOWER).EnumerateDevices(
+            timeout=2, reply_handler=safe(lambda paths: got_paths(owner, bool(on_battery), lid, list(paths))),
+            error_handler=fail)
+
+    def got_paths(owner, on_battery, lid, paths):
         batteries = []
-        for path in paths:
-            values = props(path).GetAll('org.freedesktop.UPower.Device', timeout=2)
+        remaining = [len(paths)]
+
+        def got_device(values):
             if int(values['Type']) == 2 and bool(values['PowerSupply']) and bool(values['IsPresent']):
                 percent = float(values['Percentage'])
                 if not math.isfinite(percent) or not 0 <= percent <= 100:
                     raise ValueError('malformed battery percentage')
                 batteries.append((percent, int(values['State'])))
-        if str(names.GetNameOwner(UPOWER, timeout=2)) != owner:
-            raise ValueError('UPower owner changed during snapshot')
-        states = [state for _, state in batteries]
-        discharge = ('discharging' if 2 in states else
-                     'not-discharging' if states and all(state in (1, 4, 5) for state in states)
-                     else 'unknown')
-        return {'on_battery': bool(on_battery), 'lid_closed': None if lid is None else bool(lid),
-                'percent': min((value for value, _ in batteries), default=None),
-                'discharge': discharge, 'at': time.monotonic()}
-    finally:
-        bus.close()
+            remaining[0] -= 1
+            if remaining[0] == 0:
+                verify()
+
+        def verify():
+            names.GetNameOwner(UPOWER, timeout=2, error_handler=fail,
+                reply_handler=safe(lambda again: complete(owner, again)))
+
+        def complete(owner, again):
+            if str(again) != owner:
+                raise ValueError('UPower owner changed during snapshot')
+            states = [item for _, item in batteries]
+            discharge = ('discharging' if 2 in states else
+                         'not-discharging' if states and all(item in (1, 4, 5) for item in states)
+                         else 'unknown')
+            finish({'on_battery': on_battery, 'lid_closed': None if lid is None else bool(lid),
+                    'percent': min((value for value, _ in batteries), default=None),
+                    'discharge': discharge, 'at': time.monotonic()})
+
+        if not paths:
+            verify()
+        for path in paths:
+            props(owner, path).GetAll('org.freedesktop.UPower.Device', timeout=2,
+                reply_handler=safe(got_device), error_handler=fail)
+
+    try:
+        names.GetNameOwner(UPOWER, timeout=2, reply_handler=safe(got_owner), error_handler=fail)
+    except Exception as exc:
+        fail(exc)
+
+
+def stop_gap():
+    """Best effort: release the crash-gap holder once this backend holds its own inhibitors."""
+    try:
+        subprocess.run(('/usr/bin/systemctl', 'stop', '--no-block', GAP_UNIT),
+                       check=False, timeout=5, capture_output=True)
+    except Exception as exc:
+        LOG.warning('could not stop gap holder: %s', exc)
+
+
+def start_gap():
+    """ExecStopPost: after an abnormal exit, hold inhibitors across the restart delay."""
+    if os.environ.get('SERVICE_RESULT', 'success') == 'success':
+        return
+    subprocess.run(('/usr/bin/systemd-run', '--no-block', '--collect', '--unit=' + GAP_UNIT,
+        '--property=Type=notify', '--property=NotifyAccess=main', '--property=TimeoutStartSec=10',
+        '--property=Restart=no', '--property=NoNewPrivileges=yes', '--property=ProtectHome=yes',
+        '/usr/bin/python3', '-I', '-B', os.path.realpath(__file__), '--hold-gap'),
+        check=False, timeout=10)
+
+
+def hold_gap():
+    """Run as a separate transient root unit; blocks sleep/lid only while prevention is desired."""
+    _uid, settings = Store().load()
+    if not settings['prevention_enabled']:
+        return
+    bus = dbus.SystemBus(private=True)
+    login = dbus.Interface(bus.get_object(LOGIN, LOGIN_PATH, introspect=False), LOGIN + '.Manager')
+    wanted = ['sleep'] + (['handle-lid-switch'] if settings['lid_mode'] else [])
+    fds = [login.Inhibit(what, 'Sleep Disabler system gap', 'Backend restart gap', 'block',
+                         timeout=3).take() for what in wanted]
+    notify_ready()
+    while fds:
+        signal.pause()
 
 
 class Backend(dbus.service.Object):
-    def __init__(self, bus=None, store=None, read_power_fn=read_power, ready_fn=notify_ready):
+    def __init__(self, bus=None, store=None, read_power_fn=read_power, ready_fn=notify_ready,
+                 gap_fn=stop_gap):
         dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
         self.bus = bus or dbus.SystemBus()
         self.bus.set_exit_on_disconnect(False)
@@ -105,6 +203,7 @@ class Backend(dbus.service.Object):
         self.owner_uid, self.settings = self.store.load()
         self.read_power_fn = read_power_fn
         self.ready_fn = ready_fn
+        self.gap_fn = gap_fn
         self.name = dbus.service.BusName(NAME, self.bus, do_not_queue=True)
         super().__init__(self.name, PATH)
         self.sleep_fd = None
@@ -140,7 +239,7 @@ class Backend(dbus.service.Object):
         self.bus.add_signal_receiver(self._prepare_sleep, signal_name='PrepareForSleep',
                                      dbus_interface=LOGIN + '.Manager', bus_name=LOGIN)
         GLib.timeout_add_seconds(2, self._tick)
-        GLib.timeout_add_seconds(10, self._poll_power)
+        GLib.timeout_add_seconds(POLL_SECONDS, self._poll_power)
         self._restore()
 
     def _login(self):
@@ -183,6 +282,7 @@ class Backend(dbus.service.Object):
             if not self.ready:
                 self.ready_fn()
                 self.ready = True
+                self.gap_fn()
         except Exception as exc:
             self.error = 'logind inhibitor restoration failed: ' + str(exc)
             LOG.warning('%s', self.error)
@@ -274,24 +374,23 @@ class Backend(dbus.service.Object):
             return
         self.power_pending = True
         generation = self.generation
-        def worker():
-            try:
-                result, failure = self.read_power_fn(), None
-            except Exception as exc:
-                result, failure = None, str(exc)
-            def deliver():
-                self.power_pending = False
-                self.power = result
-                if failure:
-                    self.error = 'UPower unavailable: ' + failure
-                if result and generation == self.generation:
-                    self._evaluate_failsafe()
-                if continuation:
-                    continuation(result if generation == self.generation else None)
-                self.StateChanged(self.GetState())
+        def deliver(result, failure):
+            if not self.power_pending:
                 return False
-            GLib.idle_add(deliver)
-        threading.Thread(target=worker, daemon=True, name='sleep-disabler-power').start()
+            self.power_pending = False
+            self.power = result
+            if failure:
+                self.error = 'UPower unavailable: ' + failure
+            if result and generation == self.generation:
+                self._evaluate_failsafe()
+            if continuation:
+                continuation(result if generation == self.generation else None)
+            self.StateChanged(self.GetState())
+            return False
+        try:
+            self.read_power_fn(self.bus, deliver)
+        except Exception as exc:
+            GLib.idle_add(deliver, None, str(exc))
 
     def _failsafe_met(self, power):
         return bool(power and self.settings['prevention_enabled'] and self.settings['failsafe'] and
@@ -591,6 +690,12 @@ class Backend(dbus.service.Object):
 
 def main():
     logging.basicConfig(level=logging.INFO)
+    if '--hold-gap' in sys.argv[1:]:
+        hold_gap()
+        return
+    if '--start-gap' in sys.argv[1:]:
+        start_gap()
+        return
     backend = Backend()
     GLib.MainLoop().run()
     backend._release()

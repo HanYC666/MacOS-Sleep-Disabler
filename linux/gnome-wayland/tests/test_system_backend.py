@@ -36,6 +36,7 @@ class BackendTests(unittest.TestCase):
                    'percent': 10, 'lid_closed': True}
         b._refresh_power = lambda callback=None: callback(b.power) if callback else None
         b.GetState = lambda: {}
+        b.gap_fn = mock.Mock()
         b.StateChanged = mock.Mock()
         b.SuspendPreparationDone = mock.Mock()
         b.PrepareSuspend = mock.Mock()
@@ -170,6 +171,33 @@ class BackendTests(unittest.TestCase):
                 b._authorize(':1.8')
             names.GetConnectionUnixProcessID = lambda *_args, **_kw: 42
             b._authorize(':1.8')
+
+
+    def test_gap_holder_starts_only_after_abnormal_exit(self):
+        with mock.patch.object(module.subprocess, 'run') as run:
+            with mock.patch.dict(module.os.environ, {'SERVICE_RESULT': 'success'}):
+                module.start_gap()
+            run.assert_not_called()
+            with mock.patch.dict(module.os.environ, {'SERVICE_RESULT': 'signal'}):
+                module.start_gap()
+            command = run.call_args[0][0]
+            self.assertIn('--unit=' + module.GAP_UNIT, command)
+            self.assertEqual(command[-1], '--hold-gap')
+
+    def test_stop_gap_is_non_blocking(self):
+        with mock.patch.object(module.subprocess, 'run') as run:
+            module.stop_gap()
+        command = run.call_args[0][0]
+        self.assertIn('--no-block', command)
+        self.assertIn(module.GAP_UNIT, command)
+
+    def test_hold_gap_exits_when_prevention_is_off(self):
+        store = mock.Mock()
+        store.load.return_value = (1001, {'prevention_enabled': False, 'lid_mode': True})
+        with mock.patch.object(module, 'Store', return_value=store):
+            with mock.patch.object(dbus, 'SystemBus', create=True) as bus:
+                module.hold_gap()
+        bus.assert_not_called()
 
 
 if __name__ == '__main__':

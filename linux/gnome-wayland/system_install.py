@@ -39,6 +39,8 @@ ROOT_UNIT = Path('/etc/systemd/system') / UNIT
 POLICY = Path('/etc/dbus-1/system.d/org.sleepdisabler.System.conf')
 MIGRATION = Path('/var/lib/sleep-disabler/migration.json')
 LOCK = Path('/var/lib/sleep-disabler/install.lock')
+STABLE_SECONDS = 30
+STABLE_INTERVAL = 2
 MARKER = '# Managed by Sleep Disabler system backend v1\n'
 POLICY_BYTES = b'''<!-- Managed by Sleep Disabler system backend v1 -->
 <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
@@ -92,7 +94,8 @@ def service_snapshot():
     return {'active': values.get('ActiveState') == 'active',
             'enabled': values.get('UnitFileState') == 'enabled',
             'pid': int(values.get('MainPID', '0')),
-            'reload': values.get('NeedDaemonReload') == 'yes'}
+            'reload': values.get('NeedDaemonReload') == 'yes',
+            'restarts': int(values.get('NRestarts', '0') or 0)}
 
 
 class Bridge:
@@ -227,7 +230,8 @@ def destinations(source=SOURCE, root=Path('/')):
 
 def install(uid, settings, *, source=SOURCE, root=Path('/'), execute=systemctl,
             bus_reload=reload_bus, ready=backend_ready, snapshot=service_snapshot,
-            bridge_factory=Bridge):
+            bridge_factory=Bridge, stable_seconds=STABLE_SECONDS, stable_interval=STABLE_INTERVAL,
+            sleeper=time.sleep, clock=time.monotonic):
     """Fake root/commands may be injected by isolated tests only."""
     settings = validate(settings)
     targets = destinations(source, root)
@@ -320,6 +324,23 @@ def install(uid, settings, *, source=SOURCE, root=Path('/'), execute=systemctl,
             if time.monotonic() >= deadline:
                 raise RuntimeError('system backend readiness was not proven')
             time.sleep(0.25)
+        # READY alone is not proof: a backend that crashes shortly afterwards would leave
+        # no inhibitor once the bridge and old agent are gone. Require continuous health
+        # (same PID, no restarts, inhibitors held) before the bridge is released.
+        first = snapshot()
+        stable_until = clock() + stable_seconds
+        while True:
+            try:
+                healthy = ready(uid, new_digest, old_service['pid'])
+            except Exception as exc:
+                raise RuntimeError('system backend failed its stability window: ' + str(exc))
+            current = snapshot()
+            if (not healthy or not current['active'] or current['pid'] != first['pid'] or
+                    current.get('restarts', 0) != first.get('restarts', 0)):
+                raise RuntimeError('system backend was not stable after readiness')
+            if clock() >= stable_until:
+                break
+            sleeper(stable_interval)
         record('committed')
         release_bridge = True
     except BaseException:
