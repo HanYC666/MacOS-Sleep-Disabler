@@ -15,7 +15,7 @@ Architecture decision: use a root-owned system-bus backend with installer-record
 
 - [x] T105: Support SSH/headless installation with early backend and deferred next-login session/panel setup, reject active desktop changes safely, and verify isolated rollback/settings regressions without real sudo. Depends: T103. Evidence: evidence/T105/2026-11-29-headless-local.md
 
-- [~] T106: Allow SSH/headless installation with an active same-user GNOME Wayland session using its verified bus and XDG environment and existing live upgrade safeguards; accept isolated active-session discovery, ambiguity, path and prevention-preservation regressions. Depends: T105. Evidence: evidence/T106/
+- [x] T106: Active same-user GNOME Wayland SSH installation uses verified session bus and XDG paths through live upgrade safeguards; isolated discovery, ambiguity, path and prevention-preservation regressions pass after merge. Depends: T105. Evidence: evidence/T106/2026-11-29-active-session-ssh-local.md
 
 ## Configurable lock behavior (2026-10-24)
 
