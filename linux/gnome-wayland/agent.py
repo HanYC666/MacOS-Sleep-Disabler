@@ -448,7 +448,16 @@ class Agent(dbus.service.Object):
                     setattr(self, attr, None)
                     cleanup(attr, lambda operation=operation: GLib.source_remove(operation['source']))
             raise
-        LOG.info("Agent started; prevention is off")
+        if self.desired:
+            # Replay saved intent only after signal handlers and startup probes
+            # are installed. The public async path verifies both bus owners and
+            # fresh power before reporting effective prevention.
+            try:
+                self.SetPrevention(True, reply=lambda: None,
+                    error=lambda failure: LOG.warning('Saved prevention could not be restored yet: %s', failure))
+            except Exception:
+                LOG.exception('Saved prevention restoration could not be started')
+        LOG.info("Agent started; saved prevention intent is %s", self.desired)
 
     def proxy(self, bus, name, path, interface):
         return dbus.Interface(bus.get_object(name, path, introspect=False), interface)
@@ -491,14 +500,15 @@ class Agent(dbus.service.Object):
             raise ValueError("invalid threshold")
         if type(minutes) is not int or not 1 <= minutes <= MAX_SECONDS // 60:
             raise ValueError("invalid timer duration")
-        for key in ("failsafe", "lid_mode", "lid_dimming",
+        for key in ("prevention_enabled", "failsafe", "lid_mode", "lid_dimming",
                     "timer_require_lid", "timer_require_prevention"):
             if type(values.get(key, False)) is not bool:
                 raise ValueError("invalid " + key)
         if type(values.get("lock_on_lid_close", True)) is not bool:
             raise ValueError("invalid lock_on_lid_close")
         return {
-            "threshold": threshold, "failsafe": values.get("failsafe", False),
+            "threshold": threshold, "prevention_enabled": values.get("prevention_enabled", False),
+            "failsafe": values.get("failsafe", False),
             "lid_mode": values.get("lid_mode", False),
             "lid_dimming": values.get("lid_dimming", False),
             "lock_on_lid_close": values.get("lock_on_lid_close", True),
@@ -509,6 +519,7 @@ class Agent(dbus.service.Object):
 
     def apply_settings(self, values):
         values = self.validate_settings(values)
+        self.desired = values["prevention_enabled"]
         self.threshold = values["threshold"]
         self.failsafe = values["failsafe"]
         self.lid_mode = values["lid_mode"]
@@ -527,7 +538,8 @@ class Agent(dbus.service.Object):
             self.last_error = "Preferences could not be loaded; defaults are active: " + str(error)
 
     def settings(self):
-        return {"threshold": self.threshold, "failsafe": self.failsafe,
+        return {"threshold": self.threshold, "prevention_enabled": self.desired,
+                  "failsafe": self.failsafe,
                   "lid_mode": self.lid_mode, "lid_dimming": self.lid_dimming,
                   "lock_on_lid_close": self.lock_on_lid_close,
                   "timer_minutes": self.last_timer_minutes,
@@ -558,6 +570,11 @@ class Agent(dbus.service.Object):
                     self.close_lid()
                     self.lid_outcome = 'unavailable'
                     self.set_lid_error('')
+                if not self.desired and (self.enabled or self.prevention_acquisition is not None):
+                    try:
+                        self.release_async(lambda _released: None)
+                    except Exception:
+                        LOG.exception('Prevention release failed after preferences reload')
                 self.reconcile_brightness_async('settings-reload')
             self.last_error = "Could not save preferences: " + str(error)
             self.publish()
@@ -565,7 +582,8 @@ class Agent(dbus.service.Object):
             raise dbus.DBusException("Could not save preferences: " + str(error),
                                      name=IFACE + ".PersistenceError")
         for key, value in changes.items():
-            setattr(self, {"lid_mode": "lid_mode", "lid_dimming": "lid_dimming",
+            setattr(self, {"prevention_enabled": "desired",
+                           "lid_mode": "lid_mode", "lid_dimming": "lid_dimming",
                            "timer_minutes": "last_timer_minutes",
                            "timer_require_lid": "last_timer_require_lid",
                            "timer_require_prevention": "last_timer_require_prevention"}.get(key, key), value)
@@ -3328,6 +3346,12 @@ class Agent(dbus.service.Object):
             elif origin == 'failsafe' and not self.failsafe_condition_met():
                 finish('failsafe power conditions no longer confirmed')
             else:
+                try:
+                    if self.desired:
+                        self.persist_settings(prevention_enabled=False)
+                except dbus.DBusException as failure:
+                    finish('prevention intent could not be saved: ' + str(failure))
+                    return
                 self.desired = False
                 try:
                     self.release_async(released)
@@ -4108,6 +4132,8 @@ class Agent(dbus.service.Object):
             if self.suspend_attempt is not None:
                 raise dbus.DBusException('An automatic suspend attempt is in progress',
                                          name=IFACE + '.Busy')
+            if not self.desired:
+                self.persist_settings(prevention_enabled=True)
             if reply is not None:
                 if len(self.prevention_enable_requests) >= MAX_PUBLIC_WAITERS:
                     raise dbus.DBusException('Too many pending prevention requests',
@@ -4398,6 +4424,8 @@ class Agent(dbus.service.Object):
                     len(self.prevention_release['waiters']) >= MAX_PUBLIC_WAITERS:
                 raise dbus.DBusException('Too many pending release continuations',
                                          name=IFACE + '.Busy')
+            if self.desired:
+                self.persist_settings(prevention_enabled=False)
             self.desired = False
             self.cancel_suspend_attempt('Prevention was released during suspend attempt')
             self.cancel_failsafe_evaluation()

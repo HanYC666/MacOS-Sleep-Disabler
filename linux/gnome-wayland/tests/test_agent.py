@@ -145,6 +145,71 @@ class AgentTests(unittest.TestCase):
         a.load_settings()
         self.assertFalse(a.lock_on_lid_close)
 
+    def test_prevention_intent_migrates_off_and_rejects_non_boolean(self):
+        a = self.agent
+        self.assertFalse(a.validate_settings({})['prevention_enabled'])
+        with self.assertRaises(ValueError):
+            a.validate_settings({'prevention_enabled': 1})
+        a.settings_path.write_text(json.dumps({'lid_mode': True, 'failsafe': True}))
+        a.load_settings()
+        self.assertFalse(a.desired)
+        self.assertTrue(a.lid_mode)
+        self.assertTrue(a.failsafe)
+
+    def test_prevention_intent_survives_restart_and_cleanup_without_runtime_state(self):
+        a = self.agent
+        a.acquire = mock.Mock(side_effect=lambda: setattr(a, 'enabled', True))
+        a.SetPrevention(True)
+        saved = json.loads(a.settings_path.read_text())
+        self.assertTrue(saved['prevention_enabled'])
+        self.assertEqual(set(saved), set(a.validate_settings({})))
+        a.shutting_down = True
+        a.desired = a.enabled = False  # shutdown clears runtime state
+        a.deadline = 123
+        a.fd = 42
+        a.load_settings()
+        self.assertTrue(a.desired)
+        self.assertFalse(a.enabled)
+        self.assertEqual(a.deadline, 123)  # loading never restores timer state
+        self.assertEqual(a.fd, 42)  # loading never restores an inhibitor FD
+        a.shutting_down = False
+        a.fd = None
+        a.deadline = None
+        a.SetPrevention(True)
+        self.assertTrue(a.enabled)
+        a.SetPrevention(False)
+        self.assertFalse(json.loads(a.settings_path.read_text())['prevention_enabled'])
+
+    def test_clean_stop_releases_runtime_without_clearing_saved_intent(self):
+        a = self.agent
+        a.persist_settings(prevention_enabled=True, lid_mode=True, failsafe=True)
+        a.restore_brightness_async = mock.Mock(side_effect=lambda callback: callback('unchanged'))
+        a.release_async = mock.Mock(side_effect=lambda callback, **_kwargs: callback(True))
+        a.stop()
+        self.assertFalse(a.desired)
+        self.assertTrue(a.shutting_down)
+        self.assertTrue(json.loads(a.settings_path.read_text())['prevention_enabled'])
+        a.load_settings()
+        self.assertTrue(a.desired)
+        self.assertTrue(a.lid_mode)
+        self.assertTrue(a.failsafe)
+
+    def test_switch_write_failure_leaves_existing_runtime_intent(self):
+        a = self.agent
+        a.acquire = mock.Mock()
+        with mock.patch.object(agent_module, 'atomic_json', side_effect=OSError('disk full')):
+            with self.assertRaises(FakeDBusException):
+                a.SetPrevention(True)
+        a.acquire.assert_not_called()
+        self.assertFalse(a.desired)
+        a.persist_settings(prevention_enabled=True)
+        a.release = mock.Mock()
+        with mock.patch.object(agent_module, 'atomic_json', side_effect=OSError('disk full')):
+            with self.assertRaises(FakeDBusException):
+                a.SetPrevention(False)
+        a.release.assert_not_called()
+        self.assertTrue(a.desired)
+
     def test_lock_preference_switches_keys_without_releasing_inhibitors(self):
         a = self.agent
         a.enabled = True
@@ -689,6 +754,37 @@ class AgentTests(unittest.TestCase):
             self.assertLess(events.index((name, 'Disconnected')), events.index(('settings', 'loaded')))
         session.get_is_connected.assert_has_calls([mock.call(), mock.call()])
         system.get_is_connected.assert_has_calls([mock.call(), mock.call()])
+
+    def test_startup_replays_saved_intent_after_async_probes_are_installed(self):
+        events = []
+        session, system = mock.Mock(), mock.Mock()
+        session.get_is_connected.return_value = True
+        system.get_is_connected.return_value = True
+        settings = Path(self.directory.name) / 'preferences.json'
+        settings.write_text(json.dumps({'prevention_enabled': True, 'lid_mode': True,
+                                        'failsafe': True, 'threshold': 17}))
+        def replay(_agent, enabled, reply=None, error=None):
+            events.append(('replay', enabled, _agent.desired, _agent.threshold))
+        with mock.patch.object(dbus, 'SessionBus', return_value=session, create=True), \
+                mock.patch.object(dbus, 'SystemBus', return_value=system, create=True), \
+                mock.patch.object(dbus.service, 'BusName', create=True), \
+                mock.patch.object(dbus.mainloop.glib, 'DBusGMainLoop', create=True), \
+                mock.patch.object(fake_glib, 'MainLoop', return_value=mock.Mock(), create=True), \
+                mock.patch.object(agent_module, 'data_home', return_value=Path(self.directory.name)), \
+                mock.patch.object(agent_module.Agent, 'refresh_brightness_capability',
+                                  side_effect=lambda *_args: events.append('brightness-probe')), \
+                mock.patch.object(agent_module.Agent, 'refresh_system_guard',
+                                  side_effect=lambda *_args: events.append('guard-probe')), \
+                mock.patch.object(agent_module.Agent, 'refresh_power_async',
+                                  side_effect=lambda *_args, **_kwargs: events.append('power-probe')), \
+                mock.patch.object(agent_module.Agent, 'reconcile_brightness_async'), \
+                mock.patch.object(agent_module.Agent, 'SetPrevention', replay):
+            started = agent_module.Agent()
+        self.assertEqual(events[-1], ('replay', True, True, 17))
+        self.assertLess(events.index('power-probe'), len(events) - 1)
+        self.assertTrue(started.lid_mode)
+        self.assertTrue(started.failsafe)
+        self.assertFalse(started.enabled)
 
     def test_startup_bus_construction_failure_closes_existing_connection(self):
         session = mock.Mock()
@@ -2121,6 +2217,40 @@ class AgentTests(unittest.TestCase):
         self.assertTrue(callable(login.Suspend.call_args.kwargs['error_handler']))
         self.assertTrue(self.agent.failsafe_triggered)
 
+    def test_failsafe_clears_only_prevention_intent_before_suspend(self):
+        a = self.agent
+        a.persist_settings(prevention_enabled=True, failsafe=True, threshold=17,
+                           lid_mode=True, lid_dimming=True, lock_on_lid_close=False,
+                           timer_minutes=75, timer_require_lid=True,
+                           timer_require_prevention=True)
+        self.configure_low_battery()
+        a.battery_percent = a.threshold
+        self.allow_async_sleep_steps()
+        a.release_async.side_effect = lambda callback, **_kwargs: callback(True)
+        login = types.SimpleNamespace(Suspend=mock.Mock())
+        a.proxy = mock.Mock(return_value=login)
+        self.assertTrue(a.sleep_now('Battery fell below the failsafe threshold'))
+        login.Suspend.assert_called_once()
+        saved = json.loads(a.settings_path.read_text())
+        self.assertFalse(saved.pop('prevention_enabled'))
+        self.assertEqual(saved, {key: value for key, value in a.settings().items()
+                                 if key != 'prevention_enabled'})
+        a.load_settings()
+        self.assertFalse(a.desired)
+        self.assertTrue(a.failsafe)
+        self.assertEqual(a.threshold, 17)
+
+    def test_failsafe_does_not_release_if_switch_off_cannot_be_saved(self):
+        a = self.agent
+        a.persist_settings(prevention_enabled=True, failsafe=True)
+        self.configure_low_battery()
+        self.allow_async_sleep_steps()
+        a.release_async = mock.Mock()
+        with mock.patch.object(agent_module, 'atomic_json', side_effect=OSError('disk full')):
+            self.assertTrue(a.sleep_now('Battery fell below the failsafe threshold'))
+        a.release_async.assert_not_called()
+        self.assertTrue(json.loads(a.settings_path.read_text())['prevention_enabled'])
+
     def test_failsafe_power_change_during_final_logind_read_blocks_dispatch(self):
         self.configure_low_battery()
         self.allow_async_sleep_steps()
@@ -3084,7 +3214,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(errors[0].get_dbus_name(), agent_module.IFACE + '.ReleasePending')
         a.release_async.assert_called_once()
         a.acquire_async.assert_not_called()
-        self.assertFalse(a.desired)
+        self.assertTrue(a.desired)
 
     def test_shutdown_rejects_new_prevention_request_without_acquisition(self):
         a = self.agent

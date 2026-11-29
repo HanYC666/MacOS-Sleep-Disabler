@@ -1125,6 +1125,19 @@ class CoreTests(unittest.TestCase):
         control.assert_called_once()
         state.assert_not_called()
 
+    def test_readiness_accepts_restored_prevention_on(self):
+        snapshot = {'agentRuntimeVersion': '0.6.0', 'apiVersion': 6,
+                    'panelRuntimeRegistered': False, 'panelRuntimeVersion': '',
+                    'stateHome': str(self.transaction.state_home), 'ownerPID': 4242,
+                    'desired': True, 'enabled': True}
+        with mock.patch.object(core, 'systemctl', return_value=
+                subprocess.CompletedProcess([], 0, '', '')), \
+                mock.patch.object(core, 'state', return_value=snapshot), \
+                mock.patch.object(core, 'service_main_pid', return_value=4242), \
+                mock.patch.object(core, 'READINESS_ATTEMPTS', 1):
+            self.assertTrue(core.ready(sys.executable, '0.6.0', 6,
+                                       state_home=self.transaction.state_home))
+
     def test_panel_readiness_covers_registration_retry_envelope(self):
         polls = 0
         def panel_state(_python, *, timeout):
