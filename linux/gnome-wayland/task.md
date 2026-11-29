@@ -2,7 +2,9 @@
 
 ## Environment
 
-Work directly in the main checkout; never create a worktree or second checkout. Implement and test locally with isolated fake buses; do not issue live sleep, reboot, or lid tests. Latest instruction: "dont install on kali yet"; do not connect to Kali or deploy this architecture. Remote access command: `ssh kali`; use tmux and preserve active prevention throughout any deployment.
+Work directly in the main checkout; never create a worktree or second checkout. Implement and test locally with isolated fake buses; do not issue live sleep, reboot, or lid tests. Deployment restriction: "dont install on kali yet". Remote access command: `ssh kali`; use tmux and preserve active prevention throughout any deployment. Current incident: "ok now u just completely messed it up, my laptop was on disabler active and now its slept". Stop installer work; use the previously authorized SSH access only for read-only incident diagnostics, with no installation, restart, prevention toggle, suspend, reboot, or lid tests.
+User report (2026-11-29): "i made it to make a version that would survive reboots so load a systemd service before the gnome starts which causes automatic suspends. but the current installer after running just ended up making my system suspend cuz the laptio was in close lid stay awake mode running a previous stable version." Installer output ended with "Installer bridge state could not be verified; staged code retained at /var/lib/sleep-disabler/.stage.5366Ze7o".
+- kali power: AC, max 2 parallel jobs
 
 - [x] T100: Preserve Linux preferences and the top switch across process restart/reboot; battery-failsafe sleep clears only the top switch. Accept: isolated restart, failsafe and preference regressions pass, documentation matches behavior. Depends: none. Evidence: evidence/T100/
 
@@ -22,6 +24,8 @@ Architecture decision: use a root-owned system-bus backend with installer-record
 - [x] T108: Preserve controlling-terminal access for sudo and lock ownership, with real PTY prompts, interruption cleanup, noninteractive failure and uncertain bridge-status regressions verified after merge without host sudo. Depends: T107. Evidence: evidence/T108/2026-11-29-local-pty.md
 
 - [~] T109: Distinguish a collected transient install bridge from query errors during safe staging cleanup, verify the successful-core/pending-panel outcome, and document a reliable panel activation path with isolated regressions. Depends: T108. Evidence: evidence/T109/
+
+- [~] T110: Investigate unexpected post-upgrade suspend using read-only live state/journals and local migration/inhibitor source audit; identify proven cause and preserve evidence without changing prevention or services. Depends: T108. Evidence: evidence/T110/
 
 ## Configurable lock behavior (2026-10-24)
 
