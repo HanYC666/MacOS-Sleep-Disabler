@@ -2,11 +2,14 @@
 
 ## Environment
 
-Work directly in the main checkout; never create a worktree or second checkout. Implement and test locally with isolated fake buses; do not issue live sleep, reboot, or lid tests. Deployment authorized: install it on "ssh kali". Remote access command: `ssh kali`; use tmux and preserve active prevention throughout any deployment.
+Work directly in the main checkout; never create a worktree or second checkout. Implement and test locally with isolated fake buses; do not issue live sleep, reboot, or lid tests. Latest instruction: "dont install on kali yet"; do not connect to Kali or deploy this architecture. Remote access command: `ssh kali`; use tmux and preserve active prevention throughout any deployment.
 
 - [x] T100: Preserve Linux preferences and the top switch across process restart/reboot; battery-failsafe sleep clears only the top switch. Accept: isolated restart, failsafe and preference regressions pass, documentation matches behavior. Depends: none. Evidence: evidence/T100/
 
 - [x] T101: Installed T100 on Kali with matching hashes, preserved preferences and top switch, and verified agent inhibitors after bridge removal; panel runtime awaits a later Shell reload. Depends: T100. Evidence: evidence/T101/
+
+- [~] T102: Design early system prevention backend and GNOME session split with sudo installer; accept reviewed boot ordering, trusted state/control boundary, failsafe ownership and upgrade plan. Depends: T100. Evidence: evidence/T102/
+- [ ] T103: Implement and locally verify T102 architecture and sudo installer without deployment; accept isolated backend, authorization, boot/reconnect, settings/failsafe, installer rollback tests and updated docs. Depends: T102. Evidence: evidence/T103/
 
 ## Configurable lock behavior (2026-10-24)
 
