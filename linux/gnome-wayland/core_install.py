@@ -855,7 +855,7 @@ class CoreTransaction:
             self.archive_record('committed')
         except OSError as error:
             print('Core healthy, but transaction-record archival failed: ' + str(error), file=sys.stderr)
-        print('Agent usable: exact runtime ' + version + ', API ' + str(api) + '. Prevention starts OFF.')
+        print('Agent usable: exact runtime ' + version + ', API ' + str(api) + '. Prevention follows saved preference.')
         print('CLI: ' + str(self.cli) + ' status')
         return 0
 
