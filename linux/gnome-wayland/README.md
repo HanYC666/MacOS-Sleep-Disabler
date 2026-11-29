@@ -13,11 +13,13 @@ sudo apt install python3-dbus python3-gi
 sh ./install.sh
 ```
 
-For an SSH install, run as the intended desktop user (not through `sudo sh`):
+For an SSH install, run as the intended desktop user without `sudo` (the installer prompts when administrator access is needed):
 
 ```sh
 sh ./install.sh --headless
 ```
+
+Running `sudo ./install.sh --headless` or starting from a root shell is rejected before installation files, locks, or preflight state are created. The privileged stage runs Python with bytecode writes disabled, including its independent bridge process. On exit, the installer removes only its known staged payload files; unexpected files in that stage are retained for inspection.
 
 When GNOME desktop variables are absent, `sh ./install.sh` selects the same headless entry. The installer asks for sudo only for the root-owned backend. With one active same-user GNOME Wayland Shell, it verifies Shell's PID and user-bus ownership, adopts the Shell's actual XDG paths, and runs the live upgrade checks and rollback path. It refuses ambiguous sessions, mismatched ownership, or unavailable session evidence before sudo. With no active desktop, an idle SSH user bus is allowed: read-only bus name checks ensure neither GNOME Shell nor the Sleep Disabler agent owns it, and the installer does not start the user manager or session service. This offline path installs and verifies the early backend, stages the user service and panel, enables the service through `graphical-session.target.wants`, and installs a GNOME-only autostart entry that enables the extension when Shell discovers its exact staged path. If activation remains pending, log in to GNOME Wayland, run `gnome-extensions enable sleep-disabler@local`, and inspect `sleep-disablerctl status`. Offline success proves staged files and enablement; live SSH success also requires the usual runtime checks. Physical sleep behavior remains unverified.
 

@@ -184,6 +184,7 @@ class SystemInstallTests(unittest.TestCase):
             bridge = installer.Bridge().__enter__()
             launch.assert_called_once()
             self.assertIn('--property=Type=notify', launch.call_args.args)
+            self.assertIn('-B', launch.call_args.args)
             self.assertEqual(launch.call_args.args[-1], 'hold-bridge')
             bridge.__exit__(None, None, None)
             control.assert_called_once_with('stop', installer.BRIDGE_UNIT)
