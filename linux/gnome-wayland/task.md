@@ -15,6 +15,8 @@ Architecture decision: use a root-owned system-bus backend with installer-record
 
 - [x] T105: Support SSH/headless installation with early backend and deferred next-login session/panel setup, reject active desktop changes safely, and verify isolated rollback/settings regressions without real sudo. Depends: T103. Evidence: evidence/T105/2026-11-29-headless-local.md
 
+- [~] T106: Allow SSH/headless installation with an active same-user GNOME Wayland session using its verified bus and XDG environment and existing live upgrade safeguards; accept isolated active-session discovery, ambiguity, path and prevention-preservation regressions. Depends: T105. Evidence: evidence/T106/
+
 ## Configurable lock behavior (2026-10-24)
 
 Pre-push verification: 398 isolated Python tests completed successfully (one existing systemd-verifier sandbox skip), including 225 agent, 85 core installer, 44 user installer, and 17 shortcut-guard tests. The GJS panel callback/lifecycle/error and suspend-hook harnesses passed with fake UI/bus objects. No host sleep operation was issued. Node is unavailable here, so the separate Node harness was not rerun; GJS exercised the extension callbacks. These results do not replace live Shell or hardware checks.
