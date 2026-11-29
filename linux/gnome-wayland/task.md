@@ -21,6 +21,8 @@ Architecture decision: use a root-owned system-bus backend with installer-record
 
 - [x] T108: Preserve controlling-terminal access for sudo and lock ownership, with real PTY prompts, interruption cleanup, noninteractive failure and uncertain bridge-status regressions verified after merge without host sudo. Depends: T107. Evidence: evidence/T108/2026-11-29-local-pty.md
 
+- [~] T109: Distinguish a collected transient install bridge from query errors during safe staging cleanup, verify the successful-core/pending-panel outcome, and document a reliable panel activation path with isolated regressions. Depends: T108. Evidence: evidence/T109/
+
 ## Configurable lock behavior (2026-10-24)
 
 Pre-push verification: 398 isolated Python tests completed successfully (one existing systemd-verifier sandbox skip), including 225 agent, 85 core installer, 44 user installer, and 17 shortcut-guard tests. The GJS panel callback/lifecycle/error and suspend-hook harnesses passed with fake UI/bus objects. No host sleep operation was issued. Node is unavailable here, so the separate Node harness was not rerun; GJS exercised the extension callbacks. These results do not replace live Shell or hardware checks.
