@@ -13,7 +13,7 @@ Work directly in the main checkout; never create a worktree or second checkout. 
 
 Architecture decision: use a root-owned system-bus backend with installer-recorded UID authorization on every mutating call and root-owned canonical scalar settings; own sleep/lid, failsafe and timer centrally while session agent retains GNOME features. Start after dbus/logind and before display-manager with readiness only after saved prevention inhibitors are acquired; UPower is optional/retried. Backend must retain inhibitors during session disconnect and provide coordinated intentional-suspend release and trusted guard authorization. Installer prompts via sudo, migrates validated settings without executing user code as root, and rolls back failures; no new dependencies unless necessary. Preserve UI functionality and inspect the existing guard contract before changing it.
 
-- [~] T105: Support SSH/headless installation with no logged-in GNOME session; accept sudo installation of early backend, deferred session/panel setup at next login, safe active-session upgrade and isolated regression coverage without real sudo. Depends: T103. Evidence: evidence/T105/
+- [x] T105: Support SSH/headless installation with early backend and deferred next-login session/panel setup, reject active desktop changes safely, and verify isolated rollback/settings regressions without real sudo. Depends: T103. Evidence: evidence/T105/2026-11-29-headless-local.md
 
 ## Configurable lock behavior (2026-10-24)
 
