@@ -19,6 +19,8 @@ Architecture decision: use a root-owned system-bus backend with installer-record
 
 - [x] T107: Reject root/sudo installer entry before mutations, prevent staged bytecode, clean known staging payloads safely, and verify nested-sudo/import/cleanup regressions after merge without live privilege. Depends: T106. Evidence: evidence/T107/2026-11-29-bytecode-followup.md
 
+- [~] T108: Preserve installer controlling-terminal access for interactive sudo while retaining lock ownership and safe signal cleanup; accept a real PTY fake-sudo prompt regression plus interruption and noninteractive tests without host sudo. Depends: T107. Evidence: evidence/T108/
+
 ## Configurable lock behavior (2026-10-24)
 
 Pre-push verification: 398 isolated Python tests completed successfully (one existing systemd-verifier sandbox skip), including 225 agent, 85 core installer, 44 user installer, and 17 shortcut-guard tests. The GJS panel callback/lifecycle/error and suspend-hook harnesses passed with fake UI/bus objects. No host sleep operation was issued. Node is unavailable here, so the separate Node harness was not rerun; GJS exercised the extension callbacks. These results do not replace live Shell or hardware checks.
