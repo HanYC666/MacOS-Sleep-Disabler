@@ -29,6 +29,9 @@ class InstallerTests(unittest.TestCase):
         self.home.mkdir()
         self.stubs.mkdir()
         shutil.copytree(SOURCE, self.source)
+        shell = self.source / 'install.sh'
+        shell.write_text(shell.read_text().replace('/var/lib/sleep-disabler/.stage.',
+                                                 str(self.home / '.stage.')))
         (self.source / 'dbus.py').write_text('''import os, types
 class FakeBus:
     def __init__(self, address): self.address = address
@@ -53,7 +56,7 @@ def main():'''))
         self._write_stub('sleep', '#!/bin/sh\nexit 0\n')
         self._write_stub('sudo', f'''#!{self.real_python}
 """Fail-closed sudo replacement: never invokes a privileged command."""
-import json, os, pathlib, shutil, sys, tempfile
+import json, os, pathlib, shutil, subprocess, sys, tempfile
 home = pathlib.Path(os.environ['HOME'])
 args = sys.argv[1:]
 with (home / '.fake-sudo-commands').open('a') as stream:
@@ -64,24 +67,40 @@ if args == ['/usr/bin/install', '-d', '-m', '0700', '/var/lib/sleep-disabler']:
     sys.exit(0)
 if args == ['/usr/bin/systemctl', 'is-active', '--quiet', 'sleep-disabler-install-bridge.service']:
     sys.exit(3)
-if args == ['/usr/bin/mktemp', '-d', '/var/lib/sleep-disabler/.stage.XXXXXXXX']:
-    print(tempfile.mkdtemp(prefix='.stage.', dir=home))
+if args == ['/usr/bin/mktemp', '-d', str(home / '.stage.XXXXXXXX')]:
+    print(os.environ.get('FAKE_STAGE_PATH') or tempfile.mkdtemp(prefix='.stage.', dir=home))
     sys.exit(0)
 if len(args) == 6 and args[:3] == ['/usr/bin/install', '-m', '0644'] and args[3] == '--':
     source, dest = pathlib.Path(args[4]), pathlib.Path(args[5])
     if dest.parent.parent == home and dest.parent.name.startswith('.stage.') and source.parent.resolve() == (home.parent / 'source').resolve():
+        if os.environ.get('FAIL_STAGE_COPY') == source.name:
+            sys.exit(1)
         shutil.copyfile(source, dest)
+        if os.environ.get('ADD_UNKNOWN_STAGE_FILE') == '1':
+            (dest.parent / 'unrecognized-recovery').write_text('retain')
         sys.exit(0)
-if len(args) == 4 and args[:2] == ['/usr/bin/python3', '-I'] and args[3] in ('prepare', 'finalize'):
-    stage = pathlib.Path(args[2]).parent
-    if stage.parent == home and stage.name.startswith('.stage.') and pathlib.Path(args[2]).name == 'system_install.py':
+if len(args) == 5 and args[:3] == ['/usr/bin/python3', '-I', '-B'] and args[4] in ('prepare', 'finalize'):
+    stage = pathlib.Path(args[3]).parent
+    if stage.parent == home and stage.name.startswith('.stage.') and pathlib.Path(args[3]).name == 'system_install.py':
         json.load(sys.stdin)
-        sys.exit(1 if os.environ.get('FAIL_SUDO_' + args[3].upper()) == '1' else 0)
-if len(args) == 7 and args[0] == '/usr/bin/find' and args[2:] == ['-maxdepth', '1', '-type', 'f', '-delete']:
+        if os.environ.get('VERIFY_STAGE_IMPORT') == '1':
+            check = subprocess.run([sys.executable, *args[1:3], '-c',
+                'import pathlib, runpy, sys; '
+                'runpy.run_path(sys.argv[1], run_name="staged_import_check"); '
+                'assert pathlib.Path(sys.modules["backend_state"].__file__).resolve().parent == '
+                'pathlib.Path(sys.argv[1]).resolve().parent',
+                args[3]], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+            if check.returncode:
+                print(check.stderr, file=sys.stderr)
+                sys.exit(check.returncode)
+            with (home / '.staged-import-runs').open('a') as stream:
+                stream.write(args[4] + '\\n')
+        sys.exit(1 if os.environ.get('FAIL_SUDO_' + args[4].upper()) == '1' else 0)
+if len(args) == 9 and args[0] == '/usr/bin/find' and args[2:6] == ['-maxdepth', '1', '-type', 'f'] and args[6] == '-name' and args[8] == '-delete':
     stage = pathlib.Path(args[1])
     if stage.parent == home and stage.name.startswith('.stage.'):
-        for item in stage.iterdir():
-            if item.is_file(): item.unlink()
+        item = stage / args[7]
+        if item.is_file() and not item.is_symlink(): item.unlink()
         sys.exit(0)
 if len(args) == 2 and args[0] == '/usr/bin/rmdir':
     stage = pathlib.Path(args[1])
@@ -273,6 +292,7 @@ exec /bin/mv "$@"
             'PYTHON_REAL': self.real_python,
             'PATH': str(self.stubs) + os.pathsep + env.get('PATH', ''),
             'PREV_ENABLED': '0', 'PREV_ACTIVE': '0',
+            'SUDO_UID': '',
             'FAIL_DISCOVERY': '0', 'FAIL_ENABLE': '0',
             'FAIL_ENABLED_LIST': '0', 'FAIL_ACTIVE': '0', 'FAIL_SWITCH_MOVE': '0',
             'FAIL_ROLLBACK_MOVE': '0',
@@ -393,6 +413,72 @@ exec /bin/mv "$@"
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertFalse((self.home / '.local/lib/sleep-disabler-gnome/agent.py').exists())
                 self.assertFalse(self.target.exists())
+
+    def test_nested_sudo_entry_rejected_before_lock_or_preflight(self):
+        result = self.run_installer(arguments=('--headless',), SUDO_UID='0',
+                                    DBUS_SESSION_BUS_ADDRESS='', XDG_CURRENT_DESKTOP='',
+                                    XDG_SESSION_TYPE='tty')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('without sudo', result.stderr)
+        self.assertIn('./install.sh --headless', result.stderr)
+        self.assertFalse((self.home / '.local').exists())
+        self.assertFalse((self.home / '.fake-sudo-commands').exists())
+        self.assertFalse((self.home / '.discovery-preflight-count').exists())
+
+    def test_root_stage_cleaned_after_success_prepare_failure_and_partial_copy(self):
+        cases = ({}, {'FAIL_SUDO_PREPARE': '1'},
+                 {'FAIL_STAGE_COPY': 'system_backend.py'})
+        for changes in cases:
+            with self.subTest(changes=changes):
+                result = self.run_installer(arguments=('--headless',),
+                                            DBUS_SESSION_BUS_ADDRESS='',
+                                            XDG_CURRENT_DESKTOP='', XDG_SESSION_TYPE='tty',
+                                            **changes)
+                self.assertEqual(result.returncode, 1 if changes else 0, result.stderr)
+                self.assertEqual(list(self.home.glob('.stage.*')), [])
+
+    def test_real_staged_python_import_leaves_no_bytecode_after_prepare_and_finalize(self):
+        failed = self.run_installer(arguments=('--headless',),
+                                    DBUS_SESSION_BUS_ADDRESS='', XDG_CURRENT_DESKTOP='',
+                                    XDG_SESSION_TYPE='tty', VERIFY_STAGE_IMPORT='1',
+                                    FAIL_SUDO_PREPARE='1')
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertEqual(list(self.home.glob('.stage.*')), [])
+        result = self.run_installer(arguments=('--headless',),
+                                    DBUS_SESSION_BUS_ADDRESS='', XDG_CURRENT_DESKTOP='',
+                                    XDG_SESSION_TYPE='tty', VERIFY_STAGE_IMPORT='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.home / '.staged-import-runs').read_text().splitlines(),
+                         ['prepare', 'prepare', 'finalize'])
+        self.assertEqual(list(self.home.glob('.stage.*')), [])
+
+    def test_unknown_root_stage_data_is_retained_without_deleting_it(self):
+        result = self.run_installer(arguments=('--headless',),
+                                    DBUS_SESSION_BUS_ADDRESS='', XDG_CURRENT_DESKTOP='',
+                                    XDG_SESSION_TYPE='tty', FAIL_SUDO_PREPARE='1',
+                                    ADD_UNKNOWN_STAGE_FILE='1')
+        self.assertEqual(result.returncode, 1)
+        stages = list(self.home.glob('.stage.*'))
+        self.assertEqual(len(stages), 1)
+        self.assertEqual((stages[0] / 'unrecognized-recovery').read_text(), 'retain')
+        self.assertEqual(sorted(item.name for item in stages[0].iterdir()),
+                         ['unrecognized-recovery'])
+        self.assertIn('unexpected recovery data', result.stderr)
+
+    def test_unexpected_root_stage_path_is_rejected_before_copy_or_cleanup(self):
+        foreign = self.root / 'foreign'
+        foreign.mkdir()
+        (foreign / 'keep').write_text('retain')
+        result = self.run_installer(arguments=('--headless',),
+                                    DBUS_SESSION_BUS_ADDRESS='', XDG_CURRENT_DESKTOP='',
+                                    XDG_SESSION_TYPE='tty', FAKE_STAGE_PATH=foreign)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Invalid installer stage path', result.stderr)
+        self.assertEqual((foreign / 'keep').read_text(), 'retain')
+        commands = (self.home / '.fake-sudo-commands').read_text()
+        self.assertNotIn('/usr/bin/find', commands)
+        self.assertNotIn('/usr/bin/rmdir', commands)
+        self.assertNotIn('/usr/bin/install -m 0644', commands)
 
     def test_headless_rejects_foreign_enablement_link(self):
         wants = self.home / '.config/systemd/user/graphical-session.target.wants'

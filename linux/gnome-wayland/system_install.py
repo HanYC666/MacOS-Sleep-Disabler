@@ -106,7 +106,7 @@ class Bridge:
             '--property=Type=notify', '--property=NotifyAccess=main',
             '--property=TimeoutStartSec=15', '--property=Restart=no',
             '--property=NoNewPrivileges=yes', '--property=ProtectHome=yes',
-            '/usr/bin/python3', '-I', str(SOURCE / 'system_install.py'), 'hold-bridge')
+            '/usr/bin/python3', '-I', '-B', str(SOURCE / 'system_install.py'), 'hold-bridge')
         deadline = time.monotonic() + 15
         while not bridge_ready():
             if time.monotonic() >= deadline:

@@ -1,6 +1,11 @@
 #!/bin/sh
 set -eu
 
+if [ "$(/usr/bin/id -u)" -eq 0 ] || [ "${SUDO_UID:-}" = 0 ]; then
+    printf '%s\n' 'Run ./install.sh --headless as your desktop user, without sudo; the installer prompts when administrator access is needed.' >&2
+    exit 1
+fi
+
 case "${HOME-}" in
     /*) ;;
     *) printf '%s\n' 'HOME must be an absolute path.' >&2; exit 1 ;;
@@ -109,13 +114,34 @@ if ! sudo /usr/bin/install -d -m 0700 /var/lib/sleep-disabler; then
     exit 1
 fi
 root_stage=$(sudo /usr/bin/mktemp -d /var/lib/sleep-disabler/.stage.XXXXXXXX) || exit 1
+valid_root_stage() {
+    stage_suffix=${root_stage#/var/lib/sleep-disabler/.stage.}
+    case "$root_stage:$stage_suffix" in
+        /var/lib/sleep-disabler/.stage.????????:????????) ;;
+        *) return 1 ;;
+    esac
+    case "$stage_suffix" in
+        *[!A-Za-z0-9_-]*) return 1 ;;
+    esac
+    return 0
+}
+if ! valid_root_stage; then
+    printf '%s\n' "Invalid installer stage path; inspect $root_stage" >&2
+    exit 1
+fi
 cleanup_root_stage() {
+    valid_root_stage || return 1
     if sudo /usr/bin/systemctl is-active --quiet sleep-disabler-install-bridge.service; then
         printf '%s\n' "Installer bridge remains active; staged code retained at $root_stage" >&2
         return 0
     fi
-    sudo /usr/bin/find "$root_stage" -maxdepth 1 -type f -delete
-    sudo /usr/bin/rmdir "$root_stage"
+    for payload_name in system_install.py backend_state.py system_backend.py sleep_guard.py sleep-disabler-system.service; do
+        sudo /usr/bin/find "$root_stage" -maxdepth 1 -type f -name "$payload_name" -delete || return 1
+    done
+    if ! sudo /usr/bin/rmdir "$root_stage"; then
+        printf '%s\n' "Installer stage retained at $root_stage; inspect unexpected recovery data before removing it." >&2
+        return 1
+    fi
 }
 trap 'cleanup_root_stage || true' EXIT
 for payload_name in system_install.py backend_state.py system_backend.py sleep_guard.py sleep-disabler-system.service; do
@@ -128,7 +154,7 @@ if [ "$headless" = true ] && ! "$python_bin" "$base_dir/core_install.py" --pytho
     printf '%s\n' 'Session or installation paths changed before backend deployment; staged root files will be cleaned.' >&2
     exit 1
 fi
-if ! settings_snapshot | sudo /usr/bin/python3 -I "$root_stage/system_install.py" prepare; then
+if ! settings_snapshot | sudo /usr/bin/python3 -I -B "$root_stage/system_install.py" prepare; then
     printf '%s\n' 'System backend preparation failed; the session core was not switched.' >&2
     exit 1
 fi
@@ -177,7 +203,7 @@ if ! "$python_bin" "$base_dir/core_install.py" --python "$python_bin" "$core_mod
     exit 1
 fi
 core_committed=true
-if ! settings_snapshot | sudo /usr/bin/python3 -I "$root_stage/system_install.py" finalize; then
+if ! settings_snapshot | sudo /usr/bin/python3 -I -B "$root_stage/system_install.py" finalize; then
     printf '%s\n' 'System backend migration remains in safe prevention mode; inspect its root-owned migration record.' >&2
     exit 2
 fi
