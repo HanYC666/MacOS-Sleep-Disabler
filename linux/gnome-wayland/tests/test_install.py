@@ -66,7 +66,7 @@ if args == ['-v']:
 if args == ['/usr/bin/install', '-d', '-m', '0700', '/var/lib/sleep-disabler']:
     sys.exit(0)
 if args == ['/usr/bin/systemctl', 'is-active', '--quiet', 'sleep-disabler-install-bridge.service']:
-    sys.exit(3)
+    sys.exit(1 if os.environ.get('FAIL_BRIDGE_QUERY_AUTH') == '1' else 3)
 if args == ['/usr/bin/mktemp', '-d', str(home / '.stage.XXXXXXXX')]:
     print(os.environ.get('FAKE_STAGE_PATH') or tempfile.mkdtemp(prefix='.stage.', dir=home))
     sys.exit(0)
@@ -464,6 +464,22 @@ exec /bin/mv "$@"
         self.assertEqual(sorted(item.name for item in stages[0].iterdir()),
                          ['unrecognized-recovery'])
         self.assertIn('unexpected recovery data', result.stderr)
+
+    def test_bridge_query_auth_failure_retains_staged_payload(self):
+        result = self.run_installer(arguments=('--headless',),
+                                    DBUS_SESSION_BUS_ADDRESS='', XDG_CURRENT_DESKTOP='',
+                                    XDG_SESSION_TYPE='tty', FAIL_SUDO_PREPARE='1',
+                                    FAIL_BRIDGE_QUERY_AUTH='1')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        stages = list(self.home.glob('.stage.*'))
+        self.assertEqual(len(stages), 1)
+        self.assertEqual(sorted(item.name for item in stages[0].iterdir()),
+                         ['backend_state.py', 'sleep-disabler-system.service',
+                          'sleep_guard.py', 'system_backend.py', 'system_install.py'])
+        self.assertIn('bridge state could not be verified', result.stderr)
+        commands = (self.home / '.fake-sudo-commands').read_text()
+        self.assertNotIn('/usr/bin/find', commands)
+        self.assertNotIn('/usr/bin/rmdir', commands)
 
     def test_unexpected_root_stage_path_is_rejected_before_copy_or_cleanup(self):
         foreign = self.root / 'foreign'
