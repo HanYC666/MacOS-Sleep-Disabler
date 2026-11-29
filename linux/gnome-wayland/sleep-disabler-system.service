@@ -4,13 +4,15 @@ Requires=dbus.service systemd-logind.service
 After=dbus.service systemd-logind.service
 Wants=upower.service
 Before=display-manager.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=notify
 NotifyAccess=main
 ExecStart=/usr/bin/python3 -I /usr/local/libexec/sleep-disabler/system_backend.py
-Restart=on-failure
-RestartSec=2
+Restart=always
+RestartSec=0.5
+ExecStopPost=-/usr/bin/python3 -I -B /usr/local/libexec/sleep-disabler/system_backend.py --start-gap
 TimeoutStartSec=30
 User=root
 Group=root

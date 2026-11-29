@@ -58,6 +58,15 @@ class SystemInstallTests(unittest.TestCase):
         self.uid = 1001
         self.settings = dict(installer.validate({}), prevention_enabled=True)
         self.digests = []
+        self.now = 0.0
+        self.sleeps = []
+        self.during_window = None
+
+    def sleeper(self, seconds):
+        self.sleeps.append(self.now)
+        self.now += seconds
+        if self.during_window:
+            self.during_window(len(self.sleeps))
 
     def ready(self, uid, digest, previous_pid):
         self.assertTrue(self.service.bridge)
@@ -73,7 +82,62 @@ class SystemInstallTests(unittest.TestCase):
         return installer.install(self.uid, self.settings, source=source, root=self.root,
             execute=self.service.execute, bus_reload=lambda: None,
             ready=ready or self.ready, snapshot=self.service.snapshot,
-            bridge_factory=self.service.bridge_factory)
+            bridge_factory=self.service.bridge_factory, stable_seconds=30, stable_interval=2,
+            sleeper=self.sleeper, clock=lambda: self.now)
+
+    def test_success_requires_full_stable_window_before_bridge_release(self):
+        bridges = []
+        self.during_window = lambda _n: bridges.append(self.service.bridge)
+        self.install()
+        self.assertGreaterEqual(len(self.sleeps), 15)
+        self.assertTrue(all(bridges))
+        self.assertFalse(self.service.bridge)
+
+    def test_crash_after_ready_rolls_back_and_keeps_bridge_during_window(self):
+        self.install()
+        original = (self.root / 'usr/local/libexec/sleep-disabler/system_backend.py').read_bytes()
+        source = self.root / 'next'
+        source.mkdir()
+        for name in ('backend_state.py', 'system_backend.py', 'sleep_guard.py',
+                     'sleep-disabler-system.service'):
+            (source / name).write_bytes((installer.SOURCE / name).read_bytes())
+        (source / 'system_backend.py').write_bytes(original + b'\n# next\n')
+        seen = []
+        start = len(self.sleeps)
+        def crash(n):
+            seen.append(self.service.bridge)
+            if n == start + 3:
+                self.service.execute('restart', installer.UNIT) if False else None
+                self.service.active = False
+        self.during_window = crash
+        with self.assertRaisesRegex(RuntimeError, 'stability window|not stable'):
+            self.install(source)
+        self.assertTrue(all(seen))
+        self.assertEqual((self.root / 'usr/local/libexec/sleep-disabler/system_backend.py')
+                         .read_bytes(), original)
+        self.assertTrue(self.service.active)
+        self.assertFalse(self.service.bridge)
+
+    def test_crash_loop_pid_change_fails_even_if_each_instance_is_ready(self):
+        self.install()
+        def respawn(n):
+            self.service.next_pid += 1
+            self.service.pid = self.service.next_pid
+        self.during_window = respawn
+        with self.assertRaisesRegex(RuntimeError, 'stability window|not stable'):
+            self.install()
+        self.assertFalse(self.service.bridge)
+
+    def test_ready_error_during_window_is_rolled_back(self):
+        count = []
+        def flaky(uid, digest, previous):
+            count.append(1)
+            if len(count) > 3:
+                raise RuntimeError('NameHasNoOwner')
+            return self.ready(uid, digest, previous)
+        with self.assertRaisesRegex(RuntimeError, 'stability window'):
+            self.install(ready=flaky)
+        self.assertFalse(self.service.active or self.service.bridge)
 
     def test_first_install_restarts_under_bridge_and_commits_safe_state(self):
         self.install()
@@ -83,7 +147,7 @@ class SystemInstallTests(unittest.TestCase):
         state = json.loads((self.root / 'var/lib/sleep-disabler/state.json').read_text())
         self.assertEqual(state['owner_uid'], self.uid)
         self.assertTrue(state['settings']['prevention_enabled'])
-        self.assertEqual(len(self.digests), 1)
+        self.assertEqual(len(set(self.digests)), 1)
 
     def test_retry_finalization_preserves_canonical_settings_over_stale_preferences(self):
         marker = self.root / 'migration.json'
