@@ -134,6 +134,12 @@ cleanup_root_stage() {
     if sudo /usr/bin/systemctl is-active --quiet sleep-disabler-install-bridge.service; then
         printf '%s\n' "Installer bridge remains active; staged code retained at $root_stage" >&2
         return 0
+    else
+        bridge_status=$?
+        if [ "$bridge_status" -ne 3 ]; then
+            printf '%s\n' "Installer bridge state could not be verified; staged code retained at $root_stage" >&2
+            return 1
+        fi
     fi
     for payload_name in system_install.py backend_state.py system_backend.py sleep_guard.py sleep-disabler-system.service; do
         sudo /usr/bin/find "$root_stage" -maxdepth 1 -type f -name "$payload_name" -delete || return 1

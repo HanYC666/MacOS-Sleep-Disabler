@@ -679,11 +679,11 @@ def run_installer(source, python, descriptor, headless=False):
     else:
         environment.pop('SLEEP_DISABLER_HEADLESS', None)
     process = subprocess.Popen(['sh', str(source / 'install.sh'), '--under-install-lock'],
-                               env=environment, pass_fds=(descriptor,), start_new_session=True)
+                               env=environment, pass_fds=(descriptor,))
     previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
     def forward(signum, _frame):
         try:
-            os.killpg(process.pid, signum)
+            process.send_signal(signum)
         except ProcessLookupError:
             pass
     for sig in previous:
