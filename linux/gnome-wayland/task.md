@@ -17,6 +17,8 @@ Architecture decision: use a root-owned system-bus backend with installer-record
 
 - [x] T106: Active same-user GNOME Wayland SSH installation uses verified session bus and XDG paths through live upgrade safeguards; isolated discovery, ambiguity, path and prevention-preservation regressions pass after merge. Depends: T105. Evidence: evidence/T106/2026-11-29-active-session-ssh-local.md
 
+- [~] T107: Reject root/sudo installer entry before mutations with the correct unprivileged command, clean owned staging payloads safely, and verify nested-sudo and failure-cleanup regressions without live privilege. Depends: T106. Evidence: evidence/T107/
+
 ## Configurable lock behavior (2026-10-24)
 
 Pre-push verification: 398 isolated Python tests completed successfully (one existing systemd-verifier sandbox skip), including 225 agent, 85 core installer, 44 user installer, and 17 shortcut-guard tests. The GJS panel callback/lifecycle/error and suspend-hook harnesses passed with fake UI/bus objects. No host sleep operation was issued. Node is unavailable here, so the separate Node harness was not rerun; GJS exercised the extension callbacks. These results do not replace live Shell or hardware checks.
