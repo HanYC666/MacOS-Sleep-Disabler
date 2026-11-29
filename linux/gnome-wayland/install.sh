@@ -55,6 +55,64 @@ fi
 if ! "$python_bin" "$base_dir/core_install.py" --python "$python_bin" --preflight-discovery; then
     exit 1
 fi
+settings_snapshot() {
+    "$python_bin" -I - "$base_dir/backend_state.py" "${XDG_STATE_HOME:-$HOME/.local/state}/sleep-disabler/preferences.json" <<'PYSETTINGS'
+import importlib.util
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+spec = importlib.util.spec_from_file_location('backend_state', sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+path = Path(sys.argv[2])
+try:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+except FileNotFoundError:
+    values = {}
+else:
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > 8192:
+            raise ValueError('unsafe previous preferences file')
+        values = json.loads(os.read(fd, 8193))
+    finally:
+        os.close(fd)
+print(json.dumps(module.validate(values)))
+PYSETTINGS
+}
+if ! command -v sudo >/dev/null 2>&1; then
+    printf '%s\n' 'sudo is required to install the early system backend.' >&2
+    exit 1
+fi
+if ! sudo -v; then
+    printf '%s\n' 'Administrator authentication failed; no installation started.' >&2
+    exit 1
+fi
+if ! sudo /usr/bin/install -d -m 0700 /var/lib/sleep-disabler; then
+    exit 1
+fi
+root_stage=$(sudo /usr/bin/mktemp -d /var/lib/sleep-disabler/.stage.XXXXXXXX) || exit 1
+cleanup_root_stage() {
+    if sudo /usr/bin/systemctl is-active --quiet sleep-disabler-install-bridge.service; then
+        printf '%s\n' "Installer bridge remains active; staged code retained at $root_stage" >&2
+        return 0
+    fi
+    sudo /usr/bin/find "$root_stage" -maxdepth 1 -type f -delete
+    sudo /usr/bin/rmdir "$root_stage"
+}
+trap 'cleanup_root_stage || true' EXIT
+for payload_name in system_install.py backend_state.py system_backend.py sleep_guard.py sleep-disabler-system.service; do
+    if ! sudo /usr/bin/install -m 0644 -- "$base_dir/$payload_name" "$root_stage/$payload_name"; then
+        printf '%s\n' 'Could not stage the administrator-owned backend payload.' >&2
+        exit 1
+    fi
+done
+if ! settings_snapshot | sudo /usr/bin/python3 -I "$root_stage/system_install.py" prepare; then
+    printf '%s\n' 'System backend preparation failed; the session core was not switched.' >&2
+    exit 1
+fi
 core_committed=false
 core_commit_receipt="$HOME/.local/lib/.sleep-disabler-core-commit.$$"
 if [ -e "$core_commit_receipt" ] || [ -L "$core_commit_receipt" ]; then
@@ -94,6 +152,10 @@ if ! "$python_bin" "$base_dir/core_install.py" --python "$python_bin" --commit-r
     exit 1
 fi
 core_committed=true
+if ! settings_snapshot | sudo /usr/bin/python3 -I "$root_stage/system_install.py" finalize; then
+    printf '%s\n' 'System backend migration remains in safe prevention mode; inspect its root-owned migration record.' >&2
+    exit 2
+fi
 extension_parent=$(dirname -- "$extension_target")
 if ! install -d "$extension_parent"; then
     printf '%s\n' 'Top-bar directory creation failed; the core and CLI remain usable.' >&2

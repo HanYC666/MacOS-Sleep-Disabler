@@ -636,6 +636,9 @@ class CoreTransaction:
             elif '=' in line and not line.startswith(('#', ';')):
                 key, value = line.split('=', 1)
                 if (section, key) in unit_sections:
+                    if section == 'Service' and key == 'Environment' and \
+                            value == 'SLEEP_DISABLER_SYSTEM_BACKEND=1':
+                        continue
                     raise ValueError('duplicate unit directive: ' + section + '.' + key)
                 unit_sections[(section, key)] = value
         required = {'Type': 'dbus', 'BusName': 'org.sleepdisabler.App',
@@ -644,6 +647,8 @@ class CoreTransaction:
                     'Environment': state_environment}
         if any(unit_sections.get(('Service', key)) != value for key, value in required.items()):
             raise ValueError('service structure validation failed')
+        if 'Environment=SLEEP_DISABLER_SYSTEM_BACKEND=1' not in unit_stage.read_text().splitlines():
+            raise ValueError('system backend mode is required for the session service')
         if unit_sections.get(('Unit', 'CollectMode')) != 'inactive-or-failed' or ('Service', 'CollectMode') in unit_sections:
             raise ValueError('CollectMode must be specified in the Unit section')
         if (unit_sections.get(('Unit', 'PartOf')) != 'graphical-session.target' or

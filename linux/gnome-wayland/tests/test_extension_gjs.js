@@ -108,7 +108,7 @@ panel._connected(bus, ':1.agent');
 check(calls.length === 2, 'connection requests state and registration');
 check(calls[0][7] === 3000, 'status call uses the three-second bound');
 check(calls[1][3] === 'RegisterPanelRuntime', 'runtime registration method');
-check(calls[1][4].deep_unpack()[0] === '8', 'current runtime version');
+check(calls[1][4].deep_unpack()[0] === '9', 'current runtime version');
 
 const state = {enabled: true, desired: true, timerRemaining: 0};
 calls[0][9](bus, {deep_unpack: () => [state]});
@@ -288,7 +288,7 @@ newOwnerRegistration[9](bus, {error: 'remote success followed by timeout'});
 fireTimer(changedDuringRetry._registrationRetry);
 const repeatedRegistration = calls.at(-1);
 check(repeatedRegistration[0] === ':1.after' &&
-    repeatedRegistration[4].deep_unpack()[0] === '8',
+    repeatedRegistration[4].deep_unpack()[0] === '9',
     'timeout retry repeats registration for the same owner and version');
 repeatedRegistration[9](bus, {});
 check(changedDuringRetry._registrationState === 'succeeded',

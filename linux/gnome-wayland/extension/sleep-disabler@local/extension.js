@@ -11,7 +11,7 @@ import * as SystemActions from 'resource:///org/gnome/shell/misc/systemActions.j
 const APP = 'org.sleepdisabler.App';
 const PATH = '/org/sleepdisabler/App';
 const IFACE = 'org.sleepdisabler.App1';
-const PANEL_RUNTIME_VERSION = '8';
+const PANEL_RUNTIME_VERSION = '9';
 const STATE_ATTEMPTS = 3;
 const STATE_RETRY_DELAYS = [1, 2];
 const REGISTRATION_ATTEMPTS = 3;

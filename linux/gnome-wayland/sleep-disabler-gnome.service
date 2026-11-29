@@ -10,6 +10,7 @@ Type=dbus
 BusName=org.sleepdisabler.App
 ExecStart=@AGENT_LAUNCHER@
 Environment=@STATE_HOME_ENV@
+Environment=SLEEP_DISABLER_SYSTEM_BACKEND=1
 TimeoutStartSec=20
 Restart=on-failure
 RestartSec=3

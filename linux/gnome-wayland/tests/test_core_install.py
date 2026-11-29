@@ -250,7 +250,7 @@ class CoreTests(unittest.TestCase):
         real_data.mkdir()
         selected_data = self.root / 'selected-data'
         selected_data.symlink_to(real_data)
-        canonical = real_data / 'gnome-shell/extensions/sleep-disabler@local'
+        canonical = (real_data / 'gnome-shell/extensions/sleep-disabler@local').resolve()
         fake_bus, fake_proc = self.discovery_fixture(
             [str(self.root / 'config/systemd/user')], str(selected_data))
         with mock.patch.dict(os.environ, {'XDG_DATA_HOME': str(selected_data)}), fake_bus, fake_proc, \
@@ -295,7 +295,7 @@ class CoreTests(unittest.TestCase):
         old = self.root / 'prior state'
         self.transaction.unit.write_text('[Service]\nEnvironment=' +
                                          core.environment_assignment('XDG_STATE_HOME', old) + '\n')
-        self.assertEqual(core.previous_state_home(self.transaction.unit, None, False), old)
+        self.assertEqual(core.previous_state_home(self.transaction.unit, None, False), old.resolve())
         self.transaction.unit.write_text('[Install]\nEnvironment=' +
                                          core.environment_assignment('XDG_STATE_HOME', old) + '\n')
         self.assertIsNone(core.previous_state_home(self.transaction.unit, None, False))
@@ -326,7 +326,7 @@ class CoreTests(unittest.TestCase):
                 mock.patch.object(core, 'process_start_time', return_value=12345), \
                 mock.patch.object(Path, 'read_bytes', return_value=(
                     b'HOME=/tmp\0XDG_STATE_HOME=' + os.fsencode(process_home) + b'\0')):
-            self.assertEqual(core.previous_state_home(self.transaction.unit, None, True), process_home)
+            self.assertEqual(core.previous_state_home(self.transaction.unit, None, True), process_home.resolve())
         with mock.patch.object(core, 'systemctl', return_value=pid), \
                 mock.patch.object(Path, 'stat', return_value=types.SimpleNamespace(st_uid=os.getuid())), \
                 mock.patch.object(core, 'process_start_time', return_value=12345), \
