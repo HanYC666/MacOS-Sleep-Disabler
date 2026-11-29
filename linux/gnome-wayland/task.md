@@ -2,9 +2,11 @@
 
 ## Environment
 
-Work directly in the main checkout; never create a worktree or second checkout. Implement and test locally with isolated fake buses; do not issue live sleep, reboot, or lid tests. Remote access command, if needed: `ssh kali`; use tmux and preserve active prevention throughout any deployment.
+Work directly in the main checkout; never create a worktree or second checkout. Implement and test locally with isolated fake buses; do not issue live sleep, reboot, or lid tests. Deployment authorized: install it on "ssh kali". Remote access command: `ssh kali`; use tmux and preserve active prevention throughout any deployment.
 
 - [x] T100: Preserve Linux preferences and the top switch across process restart/reboot; battery-failsafe sleep clears only the top switch. Accept: isolated restart, failsafe and preference regressions pass, documentation matches behavior. Depends: none. Evidence: evidence/T100/
+
+- [~] T101: Install T100 on Kali without interrupting active prevention; accept matching installed hashes, preserved preferences/switch and verified inhibitors after removing update bridge. Depends: T100. Evidence: evidence/T101/
 
 ## Configurable lock behavior (2026-10-24)
 
