@@ -4,7 +4,7 @@
 
 Work directly in the main checkout; never create a worktree or second checkout. Implement and test locally with isolated fake buses; do not issue live sleep, reboot, or lid tests. Remote access command, if needed: `ssh kali`; use tmux and preserve active prevention throughout any deployment.
 
-- [~] T100: Preserve Linux preferences and the top switch across process restart/reboot; battery-failsafe sleep clears only the top switch. Accept: isolated restart, failsafe and preference regressions pass, documentation matches behavior. Depends: none. Evidence: evidence/T100/
+- [x] T100: Preserve Linux preferences and the top switch across process restart/reboot; battery-failsafe sleep clears only the top switch. Accept: isolated restart, failsafe and preference regressions pass, documentation matches behavior. Depends: none. Evidence: evidence/T100/
 
 ## Configurable lock behavior (2026-10-24)
 
