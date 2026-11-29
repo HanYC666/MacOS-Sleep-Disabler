@@ -1,0 +1,11 @@
+# T101 Kali deployment, 2026-11-29
+
+Installed local `main` Linux source (`54ae5a1`) on `ssh kali` using `/tmp/t101-install-source` and remote tmux. The remote checkout was at `d294c28`; remote Git read access worked, but no branch was pushed. Host free space remained 119 GB.
+
+Before restart, the prior agent reported `desired=true`, `enabled=true`, held GNOME and login1 sleep inhibitors, and `systemGuardState=verified`. Its preferences file lacked `prevention_enabled`; all eight existing values were recorded in `preferences.before-t101.json`, then `prevention_enabled=true` was written with file and directory fsync. A separate tmux `systemd-inhibit` bridge held `sleep:handle-lid-switch:idle` in block mode across the restart. It used the guard's exact `Who`/`Why` values. The installed root helper equals the current `MARKER + sleep_guard.py` bytes, and its read-only condition returned exit 1 (skip sleep service), so no administrator install was required.
+
+`sh install.sh` committed the core and returned exit 2: "Top-bar control pending: extension is enabled but not active in Shell." It restored the previous panel directory and configuration. The installed panel `metadata.json` and `extension.js` nevertheless match local source hashes; this does **not** prove Shell loaded the panel. `panelRuntimeRegistered=false`, `panelRuntimeVersion=""`; no logout was performed.
+
+Post-install, the service was active and enabled; runtime `0.7.1` and API `7` responded. All six installed core Python source files and both installed panel files matched staged source SHA-256 values. Preferences retained all eight old values and `prevention_enabled=true`. Status reported `desired=true`, `enabled=true`, `gnomeInhibitorState=held`, `lidInhibitor=true`, `lidLockAcquired=true`, and `systemGuardState=verified`. Before bridge removal, login1 listed both the new agent's `sleep`/`handle-lid-switch` blocks and the bridge. After bridge removal, only the agent's blocks remained; status stayed enabled and the guard helper still returned exit 1. No live sleep, lid, reboot, or logout operation was issued.
+
+Raw installer output: `2026-11-29-kali-install.log.gz`. The panel runtime requires a later GNOME Shell reload/login and fresh status verification before claiming UI activation.
